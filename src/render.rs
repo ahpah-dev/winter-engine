@@ -351,11 +351,31 @@ pub fn render_project(proj: &Project, opts: &RenderOptions) -> FrameBuffer {
         }
     }
 
-    // 2. 3D Pass
+    // 2. 3D Pass (try high-poly 4x MSAA GPU hardware pipeline first, automatic CPU fallback)
     let has_3d = proj.mode != DimensionMode::Mode2D
         || proj.nodes.iter().any(|n| matches!(n.kind, NodeKind::Mesh3D | NodeKind::Light3D | NodeKind::Camera3D));
     if has_3d {
-        render_3d_pass(proj, opts, &mut fb);
+        let mut gpu_done = false;
+        #[cfg(feature = "gui")]
+        if w >= 400 {
+            if let Some(gpu_rgba) = crate::gpu::render_headless_gpu_rgba(
+                proj,
+                w,
+                h,
+                opts.view,
+                opts.editor_cam,
+                opts.show_grid,
+                opts.time,
+            ) {
+                if gpu_rgba.len() == fb.rgba.len() {
+                    fb.rgba = gpu_rgba;
+                    gpu_done = true;
+                }
+            }
+        }
+        if !gpu_done {
+            render_3d_pass(proj, opts, &mut fb);
+        }
     }
 
     // 3. 2D Pass

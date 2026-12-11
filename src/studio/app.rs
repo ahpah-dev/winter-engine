@@ -1,8 +1,9 @@
 //! Rebuilt professional minimalist Winter Studio workspace (pure-Rust egui).
 use crate::connect::{self, AgentKind};
 use crate::export;
+use crate::gpu::{build_frame_packet, WinterGpuCallback};
 use crate::ipc::{self, ConsoleEntryDto, IpcRequest, IpcResponse, StudioIpcHandle};
-use crate::math::{Color, Vec3};
+use crate::math::{Color, Mat4, Vec3};
 use crate::memory;
 use crate::physics::WorldRuntime;
 use crate::render::{encode_base64, pick_node_at, render_project, EditorCamera, GizmoMode, RenderOptions, RenderView};
@@ -12,7 +13,8 @@ use crate::sfx::{self, SFX_PRESETS};
 use crate::studio::icons::{self, Icon};
 use crate::studio::theme;
 use crate::templates::{self, TEMPLATES};
-use eframe::egui::{self, pos2, vec2, ColorImage, CornerRadius, Key, RichText, Sense, Stroke, TextureHandle, TextureOptions};
+use eframe::egui::{self, pos2, vec2, Color32, ColorImage, CornerRadius, Key, RichText, Sense, Stroke, TextureHandle, TextureOptions};
+use eframe::egui_wgpu;
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -70,6 +72,7 @@ pub struct WinterStudio {
     agent_feed: Vec<String>,
     toast: Option<(String, Instant)>,
     viewport_tex: Option<TextureHandle>,
+    gpu_enabled: bool,
     last_tris: usize,
     last_fps: f32,
     last_frame_time: Instant,
@@ -77,7 +80,7 @@ pub struct WinterStudio {
 }
 
 impl WinterStudio {
-    pub fn new(project_dir: PathBuf) -> Self {
+    pub fn new(project_dir: PathBuf, gpu_enabled: bool) -> Self {
         let edited_project = if project_dir.join("winter.toml").exists() {
             Project::load_from_dir(&project_dir).unwrap_or_else(|_| templates::build_template("3d-platformer", None).0)
         } else {
@@ -132,6 +135,7 @@ impl WinterStudio {
             agent_feed: Vec::new(),
             toast: None,
             viewport_tex: None,
+            gpu_enabled,
             last_tris: 0,
             last_fps: 60.0,
             last_frame_time: Instant::now(),
@@ -925,47 +929,107 @@ impl eframe::App for WinterStudio {
                 }
             });
 
-        // 5. Center Interactive Viewport with Rect-Anchored Floating Toolbars
+        // 5. Center Interactive GPU Viewport (4x MSAA PBR + 2048x2048 PCF Shadows + Hardware 2D/Gizmos)
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(theme::BG_STAGE).inner_margin(0.0))
             .show(ui, |ui| {
                 let vp_rect = ui.available_rect_before_wrap();
                 let avail = vp_rect.size();
-                let rw = (avail.x.clamp(320.0, 1180.0) * 0.85) as u32;
-                let rh = (avail.y.clamp(220.0, 740.0) * 0.85) as u32;
+                let ppp = ctx.pixels_per_point();
+                let phys_w = ((avail.x * ppp).round() as u32).clamp(64, 3840);
+                let phys_h = ((avail.y * ppp).round() as u32).clamp(64, 2160);
 
                 let hud: Vec<String> = self.runtime.as_ref().map(|r| r.hud_lines.clone()).unwrap_or_default();
                 let parts = self.runtime.as_ref().map(|r| r.particles.as_slice()).unwrap_or(&[]);
                 let time = self.runtime.as_ref().map(|r| r.time).unwrap_or(0.0);
-                let opts = RenderOptions {
-                    width: rw,
-                    height: rh,
-                    view: self.view_mode,
-                    editor_cam: self.editor_cam,
-                    selected_id: self.selected_id.as_deref(),
-                    gizmo_mode: self.gizmo_mode,
-                    show_grid: self.show_grid,
-                    show_gizmos: !self.playing && self.show_gizmos,
-                    hud_lines: &hud,
-                    particles: parts,
-                    time,
+
+                let resp = ui.allocate_rect(vp_rect, Sense::click_and_drag());
+
+                let (vp_mat, _eye, _fov) = if self.gpu_enabled {
+                    let (packet, vp_mat, eye, fov) = build_frame_packet(
+                        self.current_project(),
+                        phys_w,
+                        phys_h,
+                        self.view_mode,
+                        self.editor_cam,
+                        self.selected_id.as_deref(),
+                        self.show_grid,
+                        time,
+                    );
+                    self.last_tris = packet.triangles_estimate;
+                    let cb = egui_wgpu::Callback::new_paint_callback(vp_rect, WinterGpuCallback { packet });
+                    ui.painter().add(cb);
+                    (vp_mat, eye, fov)
+                } else {
+                    let rw = (avail.x.clamp(320.0, 960.0) * 0.75) as u32;
+                    let rh = (avail.y.clamp(220.0, 600.0) * 0.75) as u32;
+                    let opts = RenderOptions {
+                        width: rw,
+                        height: rh,
+                        view: self.view_mode,
+                        editor_cam: self.editor_cam,
+                        selected_id: self.selected_id.as_deref(),
+                        gizmo_mode: self.gizmo_mode,
+                        show_grid: self.show_grid,
+                        show_gizmos: !self.playing && self.show_gizmos,
+                        hud_lines: &hud,
+                        particles: parts,
+                        time,
+                    };
+                    let fb = render_project(self.current_project(), &opts);
+                    self.last_tris = fb.triangles_drawn;
+                    let img = ColorImage::from_rgba_unmultiplied([fb.width as usize, fb.height as usize], &fb.rgba);
+                    let tex = self.viewport_tex.get_or_insert_with(|| {
+                        ctx.load_texture("winter_viewport", img.clone(), TextureOptions::LINEAR)
+                    });
+                    tex.set(img, TextureOptions::LINEAR);
+                    ui.painter().image(
+                        tex.id(),
+                        vp_rect,
+                        egui::Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                        Color32::WHITE,
+                    );
+                    (Mat4::identity(), Vec3::ZERO, 55.0_f32.to_radians())
                 };
-                let fb = render_project(self.current_project(), &opts);
-                self.last_tris = fb.triangles_drawn;
 
-                let img = ColorImage::from_rgba_unmultiplied([fb.width as usize, fb.height as usize], &fb.rgba);
-                let tex = self.viewport_tex.get_or_insert_with(|| {
-                    ctx.load_texture("winter_viewport", img.clone(), TextureOptions::LINEAR)
-                });
-                tex.set(img, TextureOptions::LINEAR);
-
-                let resp = ui.add(egui::Image::new((tex.id(), avail)).sense(egui::Sense::click_and_drag()));
+                // Hardware-accelerated egui::Painter overlay for 2D nodes, emissive halos, particles, gizmos, & HUD
+                if self.gpu_enabled {
+                    let painter = ui.painter_at(vp_rect);
+                    paint_gpu_overlays(
+                        &painter,
+                        vp_rect,
+                        self.current_project(),
+                        &vp_mat,
+                        self.view_mode,
+                        self.editor_cam,
+                        self.selected_id.as_deref(),
+                        self.gizmo_mode,
+                        self.show_grid,
+                        !self.playing && self.show_gizmos,
+                        &hud,
+                        parts,
+                        time,
+                    );
+                }
 
                 if resp.clicked() && !self.playing {
                     if let Some(pos) = resp.interact_pointer_pos() {
-                        let px = ((pos.x - vp_rect.min.x) / avail.x.max(1.0)) * rw as f32;
-                        let py = ((pos.y - vp_rect.min.y) / avail.y.max(1.0)) * rh as f32;
-                        if let Some(hit_id) = pick_node_at(self.current_project(), &opts, px, py) {
+                        let pick_opts = RenderOptions {
+                            width: avail.x.max(64.0) as u32,
+                            height: avail.y.max(64.0) as u32,
+                            view: self.view_mode,
+                            editor_cam: self.editor_cam,
+                            selected_id: self.selected_id.as_deref(),
+                            gizmo_mode: self.gizmo_mode,
+                            show_grid: self.show_grid,
+                            show_gizmos: true,
+                            hud_lines: &[],
+                            particles: &[],
+                            time,
+                        };
+                        let px = pos.x - vp_rect.min.x;
+                        let py = pos.y - vp_rect.min.y;
+                        if let Some(hit_id) = pick_node_at(self.current_project(), &pick_opts, px, py) {
                             self.selected_id = Some(hit_id);
                         }
                     }
@@ -1108,10 +1172,11 @@ impl eframe::App for WinterStudio {
                             .stroke(Stroke::new(1.0, theme::BORDER))
                             .show(ui, |ui| {
                                 let msg = if self.playing {
-                                    format!("{:.0} FPS  ·  WASD Move  ·  Space Action  ·  Esc Stop", self.last_fps)
+                                    format!("{:.0} FPS (GPU)  ·  WASD Move  ·  Space Action  ·  Esc Stop", self.last_fps)
                                 } else {
                                     format!(
-                                        "{}  ·  {} nodes  ·  {} tris  ·  Shift+Drag transforms  ·  Ctrl+K commands",
+                                        "{}  ·  {}  ·  {} nodes  ·  {} tris  ·  Shift+Drag transforms  ·  Ctrl+K",
+                                        if self.gpu_enabled { "GPU 4x MSAA" } else { "CPU" },
                                         self.current_project().mode.label(),
                                         self.current_project().nodes.len(),
                                         self.last_tris
@@ -1142,6 +1207,233 @@ fn icon_for_kind(k: NodeKind) -> Icon {
         NodeKind::Particles => Icon::Particles,
         NodeKind::AudioSource => Icon::Audio,
         NodeKind::Node3D | NodeKind::Node2D => Icon::Node,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_gpu_overlays(
+    p: &egui::Painter,
+    vp_rect: egui::Rect,
+    proj: &Project,
+    vp_mat: &Mat4,
+    view_mode: RenderView,
+    editor_cam: EditorCamera,
+    selected_id: Option<&str>,
+    gizmo_mode: GizmoMode,
+    show_grid: bool,
+    show_gizmos: bool,
+    hud_lines: &[String],
+    particles: &[crate::physics::ParticleInstance],
+    time: f32,
+) {
+    let w = vp_rect.width();
+    let h = vp_rect.height();
+
+    let project_3d = |world: Vec3| -> Option<(egui::Pos2, f32)> {
+        let clip = vp_mat.mul_vec4([world.x, world.y, world.z, 1.0]);
+        if clip[3] <= 0.05 {
+            return None;
+        }
+        let ndc_x = clip[0] / clip[3];
+        let ndc_y = clip[1] / clip[3];
+        let sx = vp_rect.left() + (ndc_x * 0.5 + 0.5) * w;
+        let sy = vp_rect.top() + (0.5 - ndc_y * 0.5) * h;
+        Some((pos2(sx, sy), clip[3]))
+    };
+
+    // 1. 3D Emissive Bloom Halos & Light/Camera Markers & Particles
+    if proj.mode != DimensionMode::Mode2D {
+        if proj.world.bloom_enabled {
+            for n in &proj.nodes {
+                if !proj.is_effectively_visible(&n.id) {
+                    continue;
+                }
+                let is_pt = n.kind == NodeKind::Light3D && n.light_kind == LightKind::Point;
+                if n.emissive < 0.25 && !is_pt {
+                    continue;
+                }
+                if let Some((sp, depth)) = project_3d(proj.world_position(&n.id)) {
+                    let [r, g, b, _] = n.color.to_u8();
+                    let rad = (110.0 / depth.max(1.2)).clamp(10.0, 48.0);
+                    p.circle_filled(sp, rad, Color32::from_rgba_unmultiplied(r, g, b, 28));
+                    p.circle_filled(sp, rad * 0.55, Color32::from_rgba_unmultiplied(r, g, b, 46));
+                }
+            }
+        }
+
+        if show_gizmos {
+            for n in &proj.nodes {
+                if !proj.is_effectively_visible(&n.id) || !matches!(n.kind, NodeKind::Light3D | NodeKind::Camera3D) {
+                    continue;
+                }
+                if let Some((sp, _)) = project_3d(proj.world_position(&n.id)) {
+                    let col = if n.kind == NodeKind::Light3D { theme::WARN } else { theme::ICE };
+                    p.circle_filled(sp, 4.5, col);
+                    p.text(sp + vec2(8.0, 0.0), egui::Align2::LEFT_CENTER, &n.name, egui::FontId::proportional(11.0), col);
+                }
+            }
+        }
+
+        for pt in particles {
+            if pt.is_2d {
+                continue;
+            }
+            let life = (1.0 - pt.age / pt.lifetime).clamp(0.0, 1.0);
+            if let Some((sp, depth)) = project_3d(pt.pos) {
+                let [r, g, b, _] = pt.color.to_u8();
+                let rad = (18.0 / depth.max(0.6)).clamp(1.5, 8.0) * (0.4 + 0.6 * life);
+                p.circle_filled(sp, rad, Color32::from_rgba_unmultiplied(r, g, b, (life * 220.0) as u8));
+            }
+        }
+
+        if particles.is_empty() {
+            for n in &proj.nodes {
+                if !proj.is_effectively_visible(&n.id) || n.kind != NodeKind::Particles {
+                    continue;
+                }
+                let wp = proj.world_position(&n.id);
+                let [r, g, b, _] = n.color.to_u8();
+                for i in 0..16 {
+                    let phase = (time * 0.8 + i as f32 * 0.37).fract();
+                    let ang = i as f32 * 2.39996 + time * 0.35;
+                    let rad_ring = 0.25 + phase * n.scale.x.max(1.2);
+                    let pos = Vec3::new(wp.x + ang.cos() * rad_ring, wp.y - phase * 2.4, wp.z + ang.sin() * rad_ring);
+                    if let Some((sp, depth)) = project_3d(pos) {
+                        let pr = (16.0 / depth.max(0.8)).clamp(1.2, 5.0);
+                        p.circle_filled(sp, pr, Color32::from_rgba_unmultiplied(r, g, b, 175));
+                    }
+                }
+            }
+        }
+
+        // Crisp Vector 3D Axis Gizmo
+        if show_gizmos {
+            if let Some(sel_id) = selected_id {
+                if let Some(sel) = proj.find_node(sel_id) {
+                    if !sel.kind.is_2d() {
+                        let wp = proj.world_position(sel_id);
+                        if let Some((orig, _)) = project_3d(wp) {
+                            for (dir, col) in [
+                                (Vec3::new(1.8, 0.0, 0.0), theme::AXIS_X),
+                                (Vec3::new(0.0, 1.8, 0.0), theme::AXIS_Y),
+                                (Vec3::new(0.0, 0.0, 1.8), theme::AXIS_Z),
+                            ] {
+                                if let Some((end, _)) = project_3d(wp.add(dir)) {
+                                    p.line_segment([orig, end], Stroke::new(2.0, col));
+                                    match gizmo_mode {
+                                        GizmoMode::Scale => { p.rect_filled(egui::Rect::from_center_size(end, vec2(7.0, 7.0)), 1.5, col); }
+                                        _ => { p.circle_filled(end, 4.0, col); }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Hardware-Accelerated 2D Layer
+    let (cam_x, cam_y, zoom) = if view_mode == RenderView::GameCamera {
+        if let Some(c) = proj.nodes.iter().find(|n| proj.is_effectively_visible(&n.id) && n.kind == NodeKind::Camera2D) {
+            let wp = proj.world_position(&c.id);
+            (wp.x, wp.y, c.zoom_2d.max(0.1))
+        } else {
+            (0.0, 0.0, 1.0)
+        }
+    } else if proj.mode == DimensionMode::Mode2D {
+        (editor_cam.pan_2d[0], editor_cam.pan_2d[1], editor_cam.zoom_2d.max(0.1))
+    } else {
+        (0.0, 0.0, 1.0)
+    };
+
+    if show_grid && proj.world.show_grid && proj.mode == DimensionMode::Mode2D {
+        let step = 48.0 * zoom;
+        if step >= 12.0 {
+            let ox = (w * 0.5 - cam_x * zoom).rem_euclid(step);
+            let oy = (h * 0.5 - cam_y * zoom).rem_euclid(step);
+            let col = Color32::from_rgba_unmultiplied(110, 140, 180, 32);
+            let mut x = vp_rect.left() + ox;
+            while x < vp_rect.right() {
+                p.line_segment([pos2(x, vp_rect.top()), pos2(x, vp_rect.bottom())], Stroke::new(1.0, col));
+                x += step;
+            }
+            let mut y = vp_rect.top() + oy;
+            while y < vp_rect.bottom() {
+                p.line_segment([pos2(vp_rect.left(), y), pos2(vp_rect.right(), y)], Stroke::new(1.0, col));
+                y += step;
+            }
+        }
+    }
+
+    let to_2d = |wx: f32, wy: f32| pos2(vp_rect.center().x + (wx - cam_x) * zoom, vp_rect.center().y + (wy - cam_y) * zoom);
+    for n in &proj.nodes {
+        if !proj.is_effectively_visible(&n.id) || !n.kind.is_2d() {
+            continue;
+        }
+        let wp = proj.world_position(&n.id);
+        let sp = to_2d(wp.x, wp.y);
+        let [r, g, b, a] = n.color.to_u8();
+        let col = Color32::from_rgba_unmultiplied(r, g, b, a);
+        let is_sel = show_gizmos && selected_id == Some(n.id.as_str());
+        match n.kind {
+            NodeKind::Rect2D | NodeKind::Sprite2D => {
+                let sz = vec2(n.scale.x.abs().max(2.0) * zoom, n.scale.y.abs().max(2.0) * zoom);
+                let rect = egui::Rect::from_center_size(sp, sz);
+                if proj.world.shadows_enabled && n.cast_shadow {
+                    p.rect_filled(rect.translate(vec2(3.0, 5.0)), n.corner_radius * zoom, Color32::from_rgba_unmultiplied(0, 0, 0, 72));
+                }
+                if n.emissive > 0.2 && proj.world.bloom_enabled {
+                    p.rect_filled(rect.expand(6.0), (n.corner_radius + 6.0) * zoom, Color32::from_rgba_unmultiplied(r, g, b, 36));
+                }
+                p.rect_filled(rect, n.corner_radius * zoom, col);
+                if is_sel {
+                    p.rect_stroke(rect.expand(2.5), n.corner_radius * zoom, Stroke::new(1.5, theme::FROST), egui::StrokeKind::Outside);
+                }
+            }
+            NodeKind::Circle2D => {
+                let rad = (n.scale.x.abs().max(4.0) * 0.5) * zoom;
+                if proj.world.shadows_enabled && n.cast_shadow {
+                    p.circle_filled(sp + vec2(2.5, 4.0), rad, Color32::from_rgba_unmultiplied(0, 0, 0, 72));
+                }
+                if n.emissive > 0.2 && proj.world.bloom_enabled {
+                    p.circle_filled(sp, rad * 1.65, Color32::from_rgba_unmultiplied(r, g, b, 38));
+                }
+                p.circle_filled(sp, rad, col);
+                if is_sel {
+                    p.circle_stroke(sp, rad + 3.0, Stroke::new(1.5, theme::FROST));
+                }
+            }
+            NodeKind::Text2D => {
+                p.text(sp, egui::Align2::LEFT_TOP, &n.text, egui::FontId::proportional(n.font_size * zoom), col);
+            }
+            NodeKind::Camera2D if show_gizmos => {
+                let rect = egui::Rect::from_center_size(sp, vec2(320.0 * zoom, 180.0 * zoom));
+                p.rect_stroke(rect, 3.0, Stroke::new(1.2, theme::ICE), egui::StrokeKind::Middle);
+            }
+            _ => {}
+        }
+    }
+
+    for pt in particles {
+        if !pt.is_2d {
+            continue;
+        }
+        let life = (1.0 - pt.age / pt.lifetime).clamp(0.0, 1.0);
+        let [r, g, b, _] = pt.color.to_u8();
+        p.circle_filled(to_2d(pt.pos.x, pt.pos.y), pt.size * zoom * life, Color32::from_rgba_unmultiplied(r, g, b, (life * 220.0) as u8));
+    }
+
+    // 3. Crisp Runtime HUD
+    if !hud_lines.is_empty() {
+        let mut hy = vp_rect.top() + 52.0;
+        for line in hud_lines {
+            let bw = (line.len() as f32 * 7.1 + 22.0).min(w - 28.0);
+            let rect = egui::Rect::from_min_size(pos2(vp_rect.left() + 14.0, hy), vec2(bw, 26.0));
+            p.rect_filled(rect, 6.0, theme::glass());
+            p.text(pos2(rect.left() + 11.0, rect.center().y), egui::Align2::LEFT_CENTER, line, egui::FontId::proportional(13.0), theme::TEXT);
+            hy += 32.0;
+        }
     }
 }
 
