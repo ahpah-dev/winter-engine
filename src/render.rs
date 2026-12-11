@@ -326,12 +326,12 @@ pub fn render_project(proj: &Project, opts: &RenderOptions) -> FrameBuffer {
 
     // 4. Runtime HUD overlay
     if !opts.hud_lines.is_empty() {
-        let mut hy = 16.0;
+        let mut hy = 14.0;
         for line in opts.hud_lines {
-            let bw = (line.len() as f32 * 8.4 + 22.0).min(w as f32 - 28.0);
-            fb.draw_rect_2d(16.0 + bw * 0.5, hy + 13.0, bw, 27.0, 7.0, Color::rgba(0.03, 0.06, 0.11, 0.78));
-            fb.draw_text(27.0, hy + 4.0, line, 15.0, Color::SNOW);
-            hy += 33.0;
+            let bw = (line.len() as f32 * 6.9 + 20.0).min(w as f32 - 28.0);
+            fb.draw_rect_2d(14.0 + bw * 0.5, hy + 12.0, bw, 24.0, 6.0, Color::rgba(0.03, 0.06, 0.11, 0.78));
+            fb.draw_text(24.0, hy + 4.0, line, 14.0, Color::SNOW);
+            hy += 30.0;
         }
     }
 
@@ -467,8 +467,8 @@ struct ShadowMap {
 
 impl ShadowMap {
     fn build(proj: &Project, sun_dir: Vec3) -> Self {
-        let size = 256usize;
-        let extent = 22.0_f32;
+        let size = 512usize;
+        let extent = 18.0_f32;
         let eye = sun_dir.scale(-28.0);
         let light_view = Mat4::look_at(eye, Vec3::ZERO, Vec3::UP);
         let mut sm = Self {
@@ -543,17 +543,17 @@ impl ShadowMap {
         if x < 1 || y < 1 || x >= max || y >= max {
             return 1.0;
         }
-        let bias = 0.22;
+        let bias = 0.20;
         let mut lit = 0.0_f32;
-        for dy in 0..=1 {
-            for dx in 0..=1 {
+        for dy in -1..=1 {
+            for dx in -1..=1 {
                 let d = self.depth[(y + dy) as usize * self.size + (x + dx) as usize];
                 if z - bias <= d {
-                    lit += 0.25;
+                    lit += 1.0 / 9.0;
                 }
             }
         }
-        0.38 + 0.62 * lit
+        0.42 + 0.58 * lit
     }
 }
 
@@ -903,9 +903,9 @@ fn eval_material_color(node: &SceneNode, wpos: Vec3, _uv: [f32; 2]) -> Color {
             }
         }
         MaterialPattern::Grid => {
-            let fx = (wpos.x * 0.5).fract().abs();
-            let fz = (wpos.z * 0.5).fract().abs();
-            if fx < 0.06 || fz < 0.06 {
+            let fx = (wpos.x * 0.5).rem_euclid(1.0);
+            let fz = (wpos.z * 0.5).rem_euclid(1.0);
+            if fx < 0.045 || fz < 0.045 {
                 sec
             } else {
                 node.color
