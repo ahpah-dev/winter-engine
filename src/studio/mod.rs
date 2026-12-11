@@ -1,5 +1,7 @@
 pub mod app;
 pub mod icons;
+pub mod modeler;
+pub mod painter;
 pub mod theme;
 
 use crate::gpu::GpuSceneRenderer;

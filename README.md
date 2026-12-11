@@ -12,7 +12,7 @@
 
 ## Highlights
 
-- **100% Pure Rust, Single Binary (`winter`):** Zero Node.js, zero Python, zero Godot runtime dependencies. Includes the desktop **Winter Studio**, **MCP server**, **CLI**, **WinterScript VM**, **2D/3D software rasterizer**, **physics**, and **procedural WAV SFX synthesizer** in one native binary.
+- **100% Pure Rust, Single Binary (`winter`):** Zero Node.js, zero Python, zero Godot runtime dependencies. Bundles a **3-Workspace Creative Suite** (**Scene Engine** + **3D Modeling & Sculpting Studio** + **2D Illustration & Sprite Studio**), **MCP server**, **CLI**, **WinterScript 2.0 VM**, **GPU `wgpu` 4× MSAA PBR renderer**, **physics**, and **procedural WAV SFX synthesizer** in one native binary.
 - **Minimalist Summer-style Interface:** Familiar CLI (`winter dev`, `winter setup`, `winter doctor`, `winter ops search`, `winter tool`), `.winter/` persistent project memory (`GameSoul.md`, `build-plan.md`, `decisions.md`), and the full AI Verification Ladder (`winter_get_script_errors` → `winter_screenshot` → `winter_run_verification`).
 - **Frictionless One-Setup Connector (`winter setup`):** Connects **all 18 mainstream coding agents** in one command (`winter setup all --yes`) or 1 click inside Winter Studio (`⚡ Agents`):
   - **Claude Code** (`~/.claude.json` / `.mcp.json`)
@@ -27,7 +27,16 @@
   - **Hardware 2D Layer:** GPU-batched rounded rects, antialiased circles, soft drop shadows, emissive bloom halos, particles, and crisp typography.
   - **Physics & WinterScript 2.0 (`.ws`):** Grounded detection (`is_on_floor`), static & dynamic-dynamic collisions, terrain height collisions, spatial queries (`raycast`, `overlap_sphere`, `find_by_tag`, `nearest_with_tag`), dicts/lists/`for x in list`, `@export` inspector variables, simulated particle bursts (`emit_particles`), smooth camera follow & screen shake (`cam_follow`, `shake`), multi-scene switching (`load_scene`), and procedural WAV SFX.
   - **Standalone HTML5 Web Export:** 1-click **Export Web** (or `winter export --out dist/index.html` / `winter_export_web`) produces a zero-dependency single-file playable browser game.
-- **Professional Minimalist Winter Studio UI:** Crisp custom vector icons (`egui::Painter`, zero emojis), recessed segmented controls, colored X/Y/Z axis scrubbers, viewport-anchored floating toolbars (`Q/W/E/R` gizmos, `Shift+Drag` transforms, `F` focus, `Ctrl+Z/Y` undo/redo, `Ctrl+K` command palette), zero-jump scene outliner, tabbed bottom drawer (`Prefabs & Audio`, `Console`, `Scenes`, `Agent Feed`), and 1-click **Agents** connector modal.
+- **Full-Fledged 3D Modeling & Sculpting Studio (`Model 3D` Workspace):**
+  - Live 4× MSAA GPU-accelerated PBR sculpting viewport with 3-point studio lighting (`Clay`, `Frost`, `Chrome`, `Gold`, `Obsidian` material presets + custom Albedo/Metallic/Roughness).
+  - Real-time 3D **Sculpt Brushes** (`Inflate`, `Carve`, `Smooth`, `Grab`, `Flatten`, `Pinch`) with radius/strength sliders, live brush rings, and X-axis mirror symmetry.
+  - **Topology & Deform Modifiers:** Face/Vertex selection, `Extrude`, `Inset`, `Subdivide (Smooth / Flat)`, `Laplacian Smooth`, `Mirror X/Y`, `Flip Normals`, `Twist`, `Taper`, `Noise Displace`, and wireframe overlay.
+  - **Multi-Format 3D Import & Export:** Native pure-Rust import for **`.obj`**, **Binary/ASCII `.stl`**, and **`.glb` / `.gltf` 2.0**; export to **`.obj`** and **`.stl`**; and 1-click **Send to Scene** (or open any scene `Mesh3D` directly in `Model 3D`).
+- **Full-Fledged 2D Illustration & Sprite Studio (`Draw 2D` Workspace):**
+  - Multi-layer RGBA raster canvas (`64² Pixel`, `128² Sprite`, `512²`, `1024²`, `1280×720`) with per-layer **Blend Modes** (`Normal`, `Multiply`, `Screen`, `Add`), opacity, visibility, lock, reorder, duplicate, merge down, flip, and Undo/Redo.
+  - Smooth interpolated **Brush**, **Airbrush**, **Pixel Pen**, **Eraser**, **Flood Fill**, **Eyedropper**, **Line**, **Rect**, and **Ellipse** tools with live **Symmetry Modes** (`Mirror X`, `Mirror Y`, `Quad 4x`, `Radial 8x`) and curated color swatches.
+  - **Multi-Format 2D Import & Export:** Import **`.png`**, **`.jpg`**, **`.bmp`**, and **`.webp`** directly as layers or textured `Sprite2D` scene nodes; export **`.png`**; and 1-click **Send to Scene (Sprite2D)**.
+- **Professional Minimalist Winter Studio UI:** Unified 3-workspace top bar (`Scene` | `Model 3D` | `Draw 2D`), native **Import** menu, cohesive `44px` vertical pro tool rails with custom monochrome vector icons (`egui::Painter`, zero emojis), recessed segmented controls, colored X/Y/Z axis scrubbers, `Ctrl+K` command palette, zero-jump scene outliner, tabbed bottom drawer, and 1-click **Agents** connector modal.
 
 ---
 

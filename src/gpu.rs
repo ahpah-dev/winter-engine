@@ -2,7 +2,8 @@
 //! 4x MSAA offscreen viewport, 2048x2048 PCF shadow map, cached high-poly GPU meshes,
 //! dynamic object uniform buffer, egui_wgpu CallbackTrait integration, and headless GPU capture.
 use crate::math::{Color, Mat4, Vec3};
-use crate::mesh_gen::{build_high_poly_mesh, GpuVertex};
+use crate::mesh_gen::{build_high_poly_mesh, GpuVertex, MeshData};
+use crate::modeling::EditableMesh;
 use crate::render::{EditorCamera, RenderView};
 use crate::scene::{DimensionMode, LightKind, MaterialPattern, MeshShape, NodeKind, Project, SceneNode};
 use eframe::egui_wgpu::{self, CallbackResources, ScreenDescriptor};
@@ -54,6 +55,7 @@ enum MeshKey {
     Builtin(u8),
     Terrain(u64, i32, i32, i32),
     CustomObj(u64),
+    LiveModel,
 }
 
 fn mesh_key_for(node: &SceneNode) -> MeshKey {
@@ -94,7 +96,8 @@ pub struct DrawCallData {
     key: MeshKey,
     uniform: ObjectUniforms,
     cast_shadow: bool,
-    node_snapshot: Option<SceneNode>, // Only populated for dynamic meshes (Terrain/OBJ) if not yet cached
+    node_snapshot: Option<SceneNode>,
+    live_mesh_rev: Option<(u64, std::sync::Arc<MeshData>)>,
 }
 
 #[derive(Clone)]
@@ -126,6 +129,7 @@ pub struct GpuSceneRenderer {
     blit_sampler: wgpu::Sampler,
     targets: Option<ViewportTargets>,
     meshes: HashMap<MeshKey, GpuMesh>,
+    live_mesh_rev: u64,
     pub last_triangles: usize,
 }
 
@@ -498,6 +502,7 @@ impl GpuSceneRenderer {
             blit_sampler,
             targets: None,
             meshes,
+            live_mesh_rev: 0,
             last_triangles: 0,
         }
     }
@@ -566,9 +571,14 @@ impl GpuSceneRenderer {
     pub fn render_packet(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, pkt: &GpuFramePacket) {
         self.ensure_targets(device, pkt.width, pkt.height);
 
-        // Ensure dynamic meshes (Terrain/OBJ) are uploaded & cached once
+        // Ensure dynamic meshes (Terrain/OBJ/LiveModel) are uploaded & cached
         for dc in &pkt.draw_calls {
-            if !self.meshes.contains_key(&dc.key) {
+            if let Some((rev, ref data)) = dc.live_mesh_rev {
+                if rev != self.live_mesh_rev || !self.meshes.contains_key(&MeshKey::LiveModel) {
+                    self.meshes.insert(MeshKey::LiveModel, upload_mesh(device, data));
+                    self.live_mesh_rev = rev;
+                }
+            } else if !self.meshes.contains_key(&dc.key) {
                 if let Some(ref node) = dc.node_snapshot {
                     let data = build_high_poly_mesh(node);
                     self.meshes.insert(dc.key.clone(), upload_mesh(device, &data));
@@ -851,6 +861,7 @@ pub fn build_frame_packet(
                 },
                 cast_shadow: n.cast_shadow,
                 node_snapshot: if needs_snap { Some(n.clone()) } else { None },
+                live_mesh_rev: None,
             });
         }
     }
@@ -865,6 +876,97 @@ pub fn build_frame_packet(
         triangles_estimate: tris_est,
     };
     (pkt, vp, eye, fov_rad)
+}
+
+/// Build a dedicated 4x MSAA studio-lit GPU packet for the 3D Modeling & Sculpting workspace.
+#[allow(clippy::too_many_arguments)]
+pub fn build_modeler_packet(
+    mesh: &EditableMesh,
+    width: u32,
+    height: u32,
+    cam: EditorCamera,
+    albedo: Color,
+    metallic: f32,
+    roughness: f32,
+    show_grid: bool,
+    time: f32,
+) -> (GpuFramePacket, Mat4, Vec3) {
+    let aspect = (width.max(1) as f32) / (height.max(1) as f32);
+    let eye = cam.eye_3d();
+    let view = Mat4::look_at(eye, cam.target, Vec3::UP);
+    let proj_mat = perspective_wgpu(48.0_f32.to_radians(), aspect, 0.1, 160.0);
+    let vp = proj_mat.mul(&view);
+    let inv_vp = mat4_inverse(&vp).unwrap_or_else(Mat4::identity);
+
+    let sun_dir = Vec3::new(0.55, 0.78, 0.45).normalized();
+    let light_view = Mat4::look_at(sun_dir.scale(18.0), Vec3::ZERO, Vec3::UP);
+    let light_proj = ortho_wgpu(-8.0, 8.0, -8.0, 8.0, 1.0, 42.0);
+    let light_vp = light_proj.mul(&light_view);
+
+    // 3-point studio rim & fill point lights for pro clay/sculpt readability
+    let mut point_lights = [PointLightGpu { pos_range: [0.0; 4], col_intensity: [0.0; 4] }; 6];
+    point_lights[0] = PointLightGpu { pos_range: [-5.5, 3.0, 4.5, 18.0], col_intensity: [0.42, 0.72, 1.0, 1.15] };
+    point_lights[1] = PointLightGpu { pos_range: [4.5, 4.0, -5.5, 18.0], col_intensity: [1.0, 0.78, 0.58, 1.05] };
+
+    let frame_uniform = FrameUniforms {
+        view_proj: to_col_major(&vp),
+        inv_view_proj: to_col_major(&inv_vp),
+        light_view_proj: to_col_major(&light_vp),
+        cam_pos_time: [eye.x, eye.y, eye.z, time],
+        sun_dir_intensity: [sun_dir.x, sun_dir.y, sun_dir.z, 1.35],
+        sun_color_flags: [1.0, 0.98, 0.96, 3.0], // shadows + ACES, no stars
+        sky_top_amb: [0.07, 0.09, 0.13, 0.38],
+        sky_bottom_fog: [0.12, 0.15, 0.21, 0.008],
+        fog_color_floor: [0.10, 0.13, 0.18, -1.0],
+        ambient_color_cnt: [0.75, 0.85, 0.98, 2.0],
+        point_lights,
+    };
+
+    let data = std::sync::Arc::new(mesh.to_mesh_data());
+    let draw_calls = vec![DrawCallData {
+        key: MeshKey::LiveModel,
+        uniform: ObjectUniforms {
+            model: to_col_major(&Mat4::identity()),
+            color: [albedo.r, albedo.g, albedo.b, 1.0],
+            secondary_color: [albedo.r * 0.85, albedo.g * 0.85, albedo.b * 0.85, 1.0],
+            pbr: [metallic, roughness, 0.0, 0.0],
+            extra: [0.0, 1.0, 0.0, 0.0],
+        },
+        cast_shadow: true,
+        node_snapshot: None,
+        live_mesh_rev: Some((mesh.revision, data)),
+    }];
+
+    let pkt = GpuFramePacket {
+        width,
+        height,
+        frame_uniform,
+        draw_calls,
+        show_grid,
+        render_3d: true,
+        triangles_estimate: mesh.tris.len(),
+    };
+    (pkt, vp, eye)
+}
+
+/// Compute a world-space camera ray through a viewport point `(px, py)` in `[0..w, 0..h]`.
+pub fn viewport_ray(cam: EditorCamera, fov_deg: f32, w: f32, h: f32, px: f32, py: f32) -> (Vec3, Vec3) {
+    let eye = cam.eye_3d();
+    let view = Mat4::look_at(eye, cam.target, Vec3::UP);
+    let focal = (h * 0.5) / (fov_deg.to_radians() * 0.5).tan();
+    let dir_cam = Vec3::new((px - w * 0.5) / focal, (h * 0.5 - py) / focal, -1.0).normalized();
+    let inv_r = [
+        [view.m[0][0], view.m[1][0], view.m[2][0]],
+        [view.m[0][1], view.m[1][1], view.m[2][1]],
+        [view.m[0][2], view.m[1][2], view.m[2][2]],
+    ];
+    let dir_world = Vec3::new(
+        inv_r[0][0] * dir_cam.x + inv_r[0][1] * dir_cam.y + inv_r[0][2] * dir_cam.z,
+        inv_r[1][0] * dir_cam.x + inv_r[1][1] * dir_cam.y + inv_r[1][2] * dir_cam.z,
+        inv_r[2][0] * dir_cam.x + inv_r[2][1] * dir_cam.y + inv_r[2][2] * dir_cam.z,
+    )
+    .normalized();
+    (eye, dir_world)
 }
 
 /// Headless GPU offscreen render returning RGBA pixels (uses native Vulkan/DX12/Metal adapter!).

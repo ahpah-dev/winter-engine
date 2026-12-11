@@ -194,8 +194,8 @@ fn tool_defs() -> Vec<Value> {
             }
         }),
         json!({
-            "name": "winter_import_obj",
-            "description": "Import a Wavefront .obj mesh file as a Mesh3D node.",
+            "name": "winter_import_model",
+            "description": "Import a 3D model (.obj, .stl, .glb, .gltf) normalized as a Mesh3D node.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -203,6 +203,19 @@ fn tool_defs() -> Vec<Value> {
                     "name": { "type": "string" },
                     "position": {},
                     "color": {}
+                },
+                "required": ["path"]
+            }
+        }),
+        json!({
+            "name": "winter_import_image",
+            "description": "Import a 2D image (.png, .jpg, .bmp, .webp) into assets/sprites and add a textured Sprite2D node.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "name": { "type": "string" },
+                    "position": {}
                 },
                 "required": ["path"]
             }

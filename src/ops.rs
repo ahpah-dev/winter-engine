@@ -3,6 +3,7 @@ use crate::export;
 use crate::ipc::{self, IpcRequest};
 use crate::math::{parse_color, parse_vec3, Color, Vec3};
 use crate::memory;
+use crate::modeling;
 use crate::physics::WorldRuntime;
 use crate::render::{encode_base64, render_project, EditorCamera, GizmoMode, RenderOptions, RenderView};
 use crate::scene::{DimensionMode, MeshShape, NodeKind, Project, SceneNode};
@@ -31,7 +32,9 @@ pub const OPS_CATALOG: &[OpSpec] = &[
     OpSpec { slug: "winter_reparent_node", area: "scene", summary: "Reparent a node under another node or root" },
     OpSpec { slug: "winter_clear_scene", area: "scene", summary: "Clear all nodes from the scene" },
     OpSpec { slug: "winter_generate_terrain", area: "scene", summary: "Add a procedural 3D heightmap terrain with snow/rock shading and physics" },
-    OpSpec { slug: "winter_import_obj", area: "scene", summary: "Import a Wavefront .obj 3D mesh file into the scene" },
+    OpSpec { slug: "winter_import_obj", area: "scene", summary: "Import a 3D mesh file (.obj, .stl, .glb, .gltf) into the scene" },
+    OpSpec { slug: "winter_import_model", area: "scene", summary: "Import a 3D model (.obj, .stl, .glb, .gltf) normalized as a Mesh3D node" },
+    OpSpec { slug: "winter_import_image", area: "scene", summary: "Import a 2D image (.png, .jpg, .bmp, .webp) as a Sprite2D node" },
     OpSpec { slug: "winter_list_scenes", area: "project", summary: "List all scenes in a multi-scene project" },
     OpSpec { slug: "winter_create_scene", area: "project", summary: "Create a new scene in the project" },
     OpSpec { slug: "winter_switch_scene", area: "project", summary: "Switch the active scene" },
@@ -258,19 +261,16 @@ pub fn execute_tool(name: &str, args: &Value, project_dir: &Path) -> Result<Tool
             let msg = save_project_live_or_disk(&proj, &dir, live, &format!("Generated terrain `{id}`"))?;
             ToolOutput::json(json!({ "ok": true, "id": id, "message": msg }))
         }
-        "winter_import_obj" => {
+        "winter_import_obj" | "winter_import_model" => {
             let (mut proj, dir, live) = load_project_live_or_disk(project_dir)?;
-            let path_s = args.get("path").and_then(|v| v.as_str()).ok_or("missing `path` to .obj file")?;
+            let path_s = args.get("path").and_then(|v| v.as_str()).ok_or("missing `path` to 3D file (.obj/.stl/.glb/.gltf)")?;
             let full = if Path::new(path_s).is_absolute() { PathBuf::from(path_s) } else { dir.join(path_s) };
-            let obj_src = std::fs::read_to_string(&full).map_err(|e| format!("{}: {e}", full.display()))?;
-            let name = args
-                .get("name")
-                .and_then(|v| v.as_str())
-                .unwrap_or_else(|| full.file_stem().and_then(|s| s.to_str()).unwrap_or("ImportedMesh"));
+            let mesh = modeling::import_3d_file(&full)?;
+            let name = args.get("name").and_then(|v| v.as_str()).unwrap_or(&mesh.name);
             let mut node = SceneNode::new(name, NodeKind::Mesh3D);
             node.id = proj.unique_id(name);
             node.mesh = MeshShape::CustomObj;
-            node.obj_data = Some(obj_src);
+            node.obj_data = Some(mesh.to_obj_string());
             if let Some(pos) = args.get("position").and_then(parse_vec3) {
                 node.position = pos;
             }
@@ -278,9 +278,43 @@ pub fn execute_tool(name: &str, args: &Value, project_dir: &Path) -> Result<Tool
                 node.color = col;
             }
             let id = node.id.clone();
+            let tris = mesh.tris.len();
             proj.nodes.push(node);
-            let msg = save_project_live_or_disk(&proj, &dir, live, &format!("Imported OBJ `{id}`"))?;
-            ToolOutput::json(json!({ "ok": true, "id": id, "message": msg }))
+            let msg = save_project_live_or_disk(&proj, &dir, live, &format!("Imported 3D model `{id}` ({tris} tris)"))?;
+            ToolOutput::json(json!({ "ok": true, "id": id, "triangles": tris, "message": msg }))
+        }
+        "winter_import_image" => {
+            let (mut proj, dir, live) = load_project_live_or_disk(project_dir)?;
+            let path_s = args.get("path").and_then(|v| v.as_str()).ok_or("missing `path` to image (.png/.jpg/.webp/.bmp)")?;
+            let full = if Path::new(path_s).is_absolute() { PathBuf::from(path_s) } else { dir.join(path_s) };
+            let img = image::open(&full).map_err(|e| format!("{}: {e}", full.display()))?;
+            let (iw, ih) = (img.width(), img.height());
+            let fname = full.file_name().and_then(|s| s.to_str()).unwrap_or("sprite.png");
+            let dest_rel = format!("assets/sprites/{fname}");
+            let dest = dir.join(&dest_rel);
+            if let Some(parent) = dest.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+            }
+            if full != dest {
+                let _ = std::fs::copy(&full, &dest);
+            }
+            let name = args
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or_else(|| full.file_stem().and_then(|s| s.to_str()).unwrap_or("Sprite"));
+            let mut node = SceneNode::new(name, NodeKind::Sprite2D);
+            node.id = proj.unique_id(name);
+            node.image_path = Some(dest_rel.clone());
+            let max_dim = 180.0_f32;
+            let s = (max_dim / iw.max(ih).max(1) as f32).min(1.0);
+            node.scale = Vec3::new(iw as f32 * s, ih as f32 * s, 1.0);
+            if let Some(pos) = args.get("position").and_then(parse_vec3) {
+                node.position = pos;
+            }
+            let id = node.id.clone();
+            proj.nodes.push(node);
+            let msg = save_project_live_or_disk(&proj, &dir, live, &format!("Imported sprite `{id}` ({iw}x{ih})"))?;
+            ToolOutput::json(json!({ "ok": true, "id": id, "width": iw, "height": ih, "image_path": dest_rel, "message": msg }))
         }
         "winter_list_scenes" => {
             let (proj, _, _) = load_project_live_or_disk(project_dir)?;

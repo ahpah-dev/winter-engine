@@ -35,6 +35,19 @@ pub enum Icon {
     Grid,
     Search,
     Terrain,
+    Brush,
+    Airbrush,
+    Pixel,
+    Eraser,
+    Fill,
+    Eyedropper,
+    Line,
+    Layers,
+    Sculpt,
+    Subdivide,
+    Extrude,
+    Mirror,
+    Import,
 }
 
 pub fn paint(p: &Painter, c: Pos2, size: f32, icon: Icon, col: Color32) {
@@ -261,6 +274,102 @@ pub fn paint(p: &Painter, c: Pos2, size: f32, icon: Icon, col: Color32) {
                 pos2(c.x + s * 0.85, c.y + s * 0.55),
             ];
             p.add(Shape::line(pts, st));
+        }
+        Icon::Brush => {
+            p.line_segment([pos2(c.x - s * 0.55, c.y + s * 0.55), pos2(c.x + s * 0.65, c.y - s * 0.65)], st);
+            p.circle_filled(pos2(c.x - s * 0.55, c.y + s * 0.55), s * 0.24, col);
+        }
+        Icon::Airbrush => {
+            p.circle_stroke(c, s * 0.62, thin);
+            p.circle_filled(c, s * 0.22, col);
+            for (dx, dy) in [(-0.35, -0.35), (0.38, -0.22), (-0.25, 0.36), (0.32, 0.34)] {
+                p.circle_filled(pos2(c.x + dx * s, c.y + dy * s), 1.0, col);
+            }
+        }
+        Icon::Pixel => {
+            let d = s * 0.36;
+            let sz = vec2(s * 0.56, s * 0.56);
+            p.rect_filled(Rect::from_center_size(pos2(c.x - d, c.y - d), sz), 0.5, col);
+            p.rect_filled(Rect::from_center_size(pos2(c.x + d, c.y + d), sz), 0.5, col);
+            p.rect_stroke(Rect::from_center_size(pos2(c.x + d, c.y - d), sz), 0.5, thin, StrokeKind::Middle);
+            p.rect_stroke(Rect::from_center_size(pos2(c.x - d, c.y + d), sz), 0.5, thin, StrokeKind::Middle);
+        }
+        Icon::Eraser => {
+            let pts = vec![
+                pos2(c.x - s * 0.65, c.y + s * 0.15),
+                pos2(c.x + s * 0.15, c.y - s * 0.65),
+                pos2(c.x + s * 0.72, c.y - s * 0.08),
+                pos2(c.x - s * 0.08, c.y + s * 0.72),
+            ];
+            p.add(Shape::closed_line(pts, st));
+            p.line_segment([pos2(c.x - s * 0.65, c.y + s * 0.72), pos2(c.x + s * 0.65, c.y + s * 0.72)], thin);
+        }
+        Icon::Fill => {
+            let pts = vec![
+                pos2(c.x - s * 0.6, c.y),
+                pos2(c.x, c.y - s * 0.62),
+                pos2(c.x + s * 0.52, c.y - s * 0.08),
+                pos2(c.x - s * 0.08, c.y + s * 0.52),
+            ];
+            p.add(Shape::closed_line(pts, st));
+            p.circle_filled(pos2(c.x + s * 0.55, c.y + s * 0.45), s * 0.2, col);
+        }
+        Icon::Eyedropper => {
+            p.line_segment([pos2(c.x - s * 0.6, c.y + s * 0.6), pos2(c.x + s * 0.45, c.y - s * 0.45)], st);
+            p.circle_stroke(pos2(c.x + s * 0.52, c.y - s * 0.52), s * 0.24, st);
+        }
+        Icon::Line => {
+            p.line_segment([pos2(c.x - s * 0.72, c.y + s * 0.62), pos2(c.x + s * 0.72, c.y - s * 0.62)], st);
+            p.circle_filled(pos2(c.x - s * 0.72, c.y + s * 0.62), 1.8, col);
+            p.circle_filled(pos2(c.x + s * 0.72, c.y - s * 0.62), 1.8, col);
+        }
+        Icon::Layers => {
+            for dy in [-0.36, 0.0, 0.36] {
+                let pts = vec![
+                    pos2(c.x, c.y + (dy - 0.24) * s),
+                    pos2(c.x + s * 0.75, c.y + dy * s),
+                    pos2(c.x, c.y + (dy + 0.24) * s),
+                    pos2(c.x - s * 0.75, c.y + dy * s),
+                ];
+                p.add(Shape::closed_line(pts, thin));
+            }
+        }
+        Icon::Sculpt => {
+            p.circle_stroke(c, s * 0.72, st);
+            p.circle_filled(pos2(c.x - s * 0.18, c.y - s * 0.18), s * 0.22, col);
+        }
+        Icon::Subdivide => {
+            let r = Rect::from_center_size(c, vec2(s * 1.4, s * 1.4));
+            p.rect_stroke(r, 1.5, thin, StrokeKind::Middle);
+            p.line_segment([pos2(c.x, r.top()), pos2(c.x, r.bottom())], thin);
+            p.line_segment([pos2(r.left(), c.y), pos2(r.right(), c.y)], thin);
+            p.circle_filled(c, 2.0, col);
+        }
+        Icon::Extrude => {
+            let b = Rect::from_center_size(pos2(c.x, c.y + s * 0.3), vec2(s * 1.15, s * 0.75));
+            p.rect_stroke(b, 1.5, thin, StrokeKind::Middle);
+            p.line_segment([pos2(c.x, c.y + s * 0.05), pos2(c.x, c.y - s * 0.75)], st);
+            p.line_segment([pos2(c.x, c.y - s * 0.75), pos2(c.x - s * 0.35, c.y - s * 0.4)], st);
+            p.line_segment([pos2(c.x, c.y - s * 0.75), pos2(c.x + s * 0.35, c.y - s * 0.4)], st);
+        }
+        Icon::Mirror => {
+            p.line_segment([pos2(c.x, c.y - s * 0.8), pos2(c.x, c.y + s * 0.8)], thin);
+            let l = vec![pos2(c.x - s * 0.2, c.y - s * 0.45), pos2(c.x - s * 0.75, c.y), pos2(c.x - s * 0.2, c.y + s * 0.45)];
+            let r = vec![pos2(c.x + s * 0.2, c.y - s * 0.45), pos2(c.x + s * 0.75, c.y), pos2(c.x + s * 0.2, c.y + s * 0.45)];
+            p.add(Shape::closed_line(l, thin));
+            p.add(Shape::closed_line(r, thin));
+        }
+        Icon::Import => {
+            p.line_segment([pos2(c.x, c.y - s * 0.72), pos2(c.x, c.y + s * 0.35)], st);
+            p.line_segment([pos2(c.x, c.y + s * 0.35), pos2(c.x - s * 0.38, c.y - s * 0.05)], st);
+            p.line_segment([pos2(c.x, c.y + s * 0.35), pos2(c.x + s * 0.38, c.y - s * 0.05)], st);
+            let tray = vec![
+                pos2(c.x - s * 0.7, c.y + s * 0.25),
+                pos2(c.x - s * 0.7, c.y + s * 0.72),
+                pos2(c.x + s * 0.7, c.y + s * 0.72),
+                pos2(c.x + s * 0.7, c.y + s * 0.25),
+            ];
+            p.add(Shape::line(tray, st));
         }
     }
 }

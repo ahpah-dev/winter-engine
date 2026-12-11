@@ -5,18 +5,29 @@ use crate::gpu::{build_frame_packet, WinterGpuCallback};
 use crate::ipc::{self, ConsoleEntryDto, IpcRequest, IpcResponse, StudioIpcHandle};
 use crate::math::{Color, Mat4, Vec3};
 use crate::memory;
+use crate::modeling;
 use crate::physics::WorldRuntime;
 use crate::render::{encode_base64, pick_node_at, render_project, EditorCamera, GizmoMode, RenderOptions, RenderView};
 use crate::scene::{DimensionMode, LightKind, MaterialPattern, MeshShape, NodeKind, Project, SceneNode};
 use crate::script::{compile_script, extract_exports};
 use crate::sfx::{self, SFX_PRESETS};
 use crate::studio::icons::{self, Icon};
+use crate::studio::modeler::{ModelerAction, ModelerState};
+use crate::studio::painter::{PainterAction, PainterState};
 use crate::studio::theme;
 use crate::templates::{self, TEMPLATES};
 use eframe::egui::{self, pos2, vec2, Color32, ColorImage, CornerRadius, Key, RichText, Sense, Stroke, TextureHandle, TextureOptions};
 use eframe::egui_wgpu;
-use std::path::PathBuf;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Workspace {
+    Scene,
+    Model3D,
+    Draw2D,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RightTab {
@@ -44,6 +55,11 @@ const FEATURED_AGENTS: [AgentKind; 6] = [
 
 pub struct WinterStudio {
     project_dir: PathBuf,
+    workspace: Workspace,
+    modeler: ModelerState,
+    painter: PainterState,
+    sprite_textures: HashMap<String, TextureHandle>,
+    app_start: Instant,
     edited_project: Project,
     undo_stack: Vec<Project>,
     redo_stack: Vec<Project>,
@@ -107,6 +123,11 @@ impl WinterStudio {
 
         Self {
             project_dir,
+            workspace: Workspace::Scene,
+            modeler: ModelerState::default(),
+            painter: PainterState::default(),
+            sprite_textures: HashMap::new(),
+            app_start: Instant::now(),
             edited_project,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
@@ -206,6 +227,126 @@ impl WinterStudio {
         match export::write_web_export(&self.edited_project, &out) {
             Ok(()) => self.set_toast(format!("Exported {}", out.display())),
             Err(e) => self.set_toast(format!("Export error: {e}")),
+        }
+    }
+
+    fn import_3d_dialog(&mut self) {
+        if let Some(path) = rfd::FileDialog::new()
+            .add_filter("3D Models", &["obj", "stl", "glb", "gltf"])
+            .pick_file()
+        {
+            match self.workspace {
+                Workspace::Model3D => match self.modeler.import_from_path(&path) {
+                    Ok(m) => self.set_toast(m),
+                    Err(e) => self.set_toast(format!("Import error: {e}")),
+                },
+                _ => match modeling::import_3d_file(&path) {
+                    Ok(mesh) => {
+                        self.push_undo();
+                        let mut node = SceneNode::new(mesh.name.clone(), NodeKind::Mesh3D);
+                        node.mesh = MeshShape::CustomObj;
+                        node.obj_data = Some(mesh.to_obj_string());
+                        node.position = Vec3::new(0.0, 1.0, 0.0);
+                        node.scale = Vec3::new(1.5, 1.5, 1.5);
+                        node.color = Color::SNOW;
+                        node.id = self.edited_project.unique_id(&node.name);
+                        let id = node.id.clone();
+                        self.edited_project.nodes.push(node);
+                        self.selected_id = Some(id);
+                        self.workspace = Workspace::Scene;
+                        self.set_toast(format!(
+                            "Imported 3D `{}` ({} tris)",
+                            mesh.name,
+                            mesh.tris.len()
+                        ));
+                    }
+                    Err(e) => self.set_toast(format!("3D import error: {e}")),
+                },
+            }
+        }
+    }
+
+    fn import_2d_dialog(&mut self) {
+        if let Some(path) = rfd::FileDialog::new()
+            .add_filter("Images", &["png", "jpg", "jpeg", "bmp", "webp"])
+            .pick_file()
+        {
+            match self.workspace {
+                Workspace::Draw2D => match self.painter.import_image(&path) {
+                    Ok(m) => self.set_toast(m),
+                    Err(e) => self.set_toast(format!("Image import error: {e}")),
+                },
+                _ => self.import_image_into_scene(&path),
+            }
+        }
+    }
+
+    fn import_image_into_scene(&mut self, path: &Path) {
+        let img = match image::open(path) {
+            Ok(i) => i.to_rgba8(),
+            Err(e) => {
+                self.set_toast(format!("Image import error: {e}"));
+                return;
+            }
+        };
+        let (w, h) = img.dimensions();
+        let stem = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("Sprite")
+            .to_string();
+        let safe: String = stem
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+            .collect();
+        let rel = format!("assets/sprites/{safe}.png");
+        let dst = self.project_dir.join(&rel);
+        if let Some(p) = dst.parent() {
+            let _ = std::fs::create_dir_all(p);
+        }
+        if let Err(e) = img.save(&dst) {
+            self.set_toast(format!("Save sprite error: {e}"));
+            return;
+        }
+        self.sprite_textures.remove(&rel);
+        self.push_undo();
+        let mut node = SceneNode::new(stem.clone(), NodeKind::Sprite2D);
+        node.image_path = Some(rel);
+        node.color = Color::WHITE;
+        let max_dim = w.max(h).max(1) as f32;
+        let s = (220.0 / max_dim).min(1.0);
+        node.scale = Vec3::new((w as f32 * s).max(24.0), (h as f32 * s).max(24.0), 1.0);
+        node.id = self.edited_project.unique_id(&node.name);
+        let id = node.id.clone();
+        self.edited_project.nodes.push(node);
+        self.selected_id = Some(id);
+        self.workspace = Workspace::Scene;
+        self.set_toast(format!("Imported Sprite2D `{stem}` ({w}×{h})"));
+    }
+
+    fn ensure_sprite_textures(&mut self, ctx: &egui::Context) {
+        let paths: Vec<String> = self
+            .current_project()
+            .nodes
+            .iter()
+            .filter_map(|n| n.image_path.clone())
+            .collect();
+        for rel in paths {
+            if self.sprite_textures.contains_key(&rel) {
+                continue;
+            }
+            let full = if Path::new(&rel).is_absolute() {
+                PathBuf::from(&rel)
+            } else {
+                self.project_dir.join(&rel)
+            };
+            if let Ok(dyn_img) = image::open(&full) {
+                let rgba = dyn_img.to_rgba8();
+                let (w, h) = rgba.dimensions();
+                let cimg = ColorImage::from_rgba_unmultiplied([w as usize, h as usize], rgba.as_raw());
+                let tex = ctx.load_texture(format!("sprite:{rel}"), cimg, TextureOptions::LINEAR);
+                self.sprite_textures.insert(rel, tex);
+            }
         }
     }
 
@@ -511,34 +652,52 @@ impl WinterStudio {
             }
             if !self.playing {
                 if i.modifiers.command && i.key_pressed(Key::Z) {
-                    if i.modifiers.shift { self.redo(); } else { self.undo(); }
-                } else if i.modifiers.command && i.key_pressed(Key::Y) {
-                    self.redo();
-                } else if i.modifiers.command && i.key_pressed(Key::D) {
-                    if let Some(ref id) = self.selected_id.clone() {
-                        self.push_undo();
-                        if let Ok(copy) = self.edited_project.duplicate_node(id) {
-                            self.selected_id = Some(copy.id);
-                            self.set_toast("Duplicated node");
+                    if i.modifiers.shift {
+                        match self.workspace {
+                            Workspace::Scene => self.redo(),
+                            Workspace::Model3D => { if self.modeler.redo() { self.set_toast("Redo 3D"); } }
+                            Workspace::Draw2D => { if self.painter.doc.redo() { self.set_toast("Redo 2D"); } }
+                        }
+                    } else {
+                        match self.workspace {
+                            Workspace::Scene => self.undo(),
+                            Workspace::Model3D => { if self.modeler.undo() { self.set_toast("Undo 3D"); } }
+                            Workspace::Draw2D => { if self.painter.doc.undo() { self.set_toast("Undo 2D"); } }
                         }
                     }
-                } else if i.key_pressed(Key::Delete) {
-                    if let Some(id) = self.selected_id.clone() {
-                        self.push_undo();
-                        self.edited_project.nodes.retain(|n| n.id != id);
-                        self.selected_id = self.edited_project.nodes.first().map(|n| n.id.clone());
-                        self.set_toast("Deleted node");
+                } else if i.modifiers.command && i.key_pressed(Key::Y) {
+                    match self.workspace {
+                        Workspace::Scene => self.redo(),
+                        Workspace::Model3D => { if self.modeler.redo() { self.set_toast("Redo 3D"); } }
+                        Workspace::Draw2D => { if self.painter.doc.redo() { self.set_toast("Redo 2D"); } }
                     }
-                } else if i.key_pressed(Key::Q) {
-                    self.gizmo_mode = GizmoMode::Select;
-                } else if i.key_pressed(Key::W) {
-                    self.gizmo_mode = GizmoMode::Move;
-                } else if i.key_pressed(Key::E) {
-                    self.gizmo_mode = GizmoMode::Rotate;
-                } else if i.key_pressed(Key::R) {
-                    self.gizmo_mode = GizmoMode::Scale;
-                } else if i.key_pressed(Key::F) {
-                    self.focus_selected();
+                } else if self.workspace == Workspace::Scene {
+                    if i.modifiers.command && i.key_pressed(Key::D) {
+                        if let Some(ref id) = self.selected_id.clone() {
+                            self.push_undo();
+                            if let Ok(copy) = self.edited_project.duplicate_node(id) {
+                                self.selected_id = Some(copy.id);
+                                self.set_toast("Duplicated node");
+                            }
+                        }
+                    } else if i.key_pressed(Key::Delete) {
+                        if let Some(id) = self.selected_id.clone() {
+                            self.push_undo();
+                            self.edited_project.nodes.retain(|n| n.id != id);
+                            self.selected_id = self.edited_project.nodes.first().map(|n| n.id.clone());
+                            self.set_toast("Deleted node");
+                        }
+                    } else if i.key_pressed(Key::Q) {
+                        self.gizmo_mode = GizmoMode::Select;
+                    } else if i.key_pressed(Key::W) {
+                        self.gizmo_mode = GizmoMode::Move;
+                    } else if i.key_pressed(Key::E) {
+                        self.gizmo_mode = GizmoMode::Rotate;
+                    } else if i.key_pressed(Key::R) {
+                        self.gizmo_mode = GizmoMode::Scale;
+                    } else if i.key_pressed(Key::F) {
+                        self.focus_selected();
+                    }
                 }
             }
         });
@@ -604,73 +763,143 @@ impl eframe::App for WinterStudio {
                     ui.label(RichText::new("/").color(theme::MUTED2));
                     ui.label(RichText::new(&self.edited_project.name).color(theme::MUTED).size(12.5));
 
-                    // Dimension toggle
+                    ui.add_space(4.0);
+
+                    // Primary 3-Workspace Switcher
                     theme::seg_group(ui, |ui| {
-                        for (m, lbl) in [(DimensionMode::Mode3D, "3D"), (DimensionMode::Mode2D, "2D"), (DimensionMode::Hybrid, "2D+3D")] {
-                            if theme::seg_tab(ui, lbl, self.edited_project.mode == m) && !self.playing {
-                                self.push_undo();
-                                self.edited_project.mode = m;
+                        for (ws, lbl) in [
+                            (Workspace::Scene, "Scene"),
+                            (Workspace::Model3D, "Model 3D"),
+                            (Workspace::Draw2D, "Draw 2D"),
+                        ] {
+                            if theme::seg_tab(ui, lbl, self.workspace == ws) {
+                                if self.playing && ws != Workspace::Scene {
+                                    self.stop_play();
+                                }
+                                self.workspace = ws;
                             }
                         }
                     });
 
-                    ui.menu_button(RichText::new("Templates").color(theme::MUTED).size(12.0), |ui| {
-                        for tpl in TEMPLATES {
-                            if ui.button(format!("{}  ({})", tpl.title, tpl.mode.label())).clicked() {
-                                self.push_undo();
-                                let (p, soul) = templates::build_template(tpl.id, Some(&self.edited_project.name));
-                                self.edited_project = p;
-                                self.stop_play();
-                                self.selected_id = self.edited_project.nodes.first().map(|n| n.id.clone());
-                                self.active_script_key = self.edited_project.scripts.keys().next().cloned().unwrap_or_default();
-                                let _ = self.edited_project.save_to_dir(&self.project_dir);
-                                let _ = memory::write_memory_file(&self.project_dir, "soul", &soul);
-                                self.memory_soul = soul;
-                                self.set_toast(format!("Loaded {}", tpl.title));
-                                ui.close();
-                            }
+                    // Unified Import Menu (3D & 2D)
+                    ui.menu_button(RichText::new("Import").color(theme::FROST).size(12.0), |ui| {
+                        if ui.button("Import 3D Model (.obj, .stl, .glb, .gltf)...").clicked() {
+                            ui.close();
+                            self.import_3d_dialog();
+                        }
+                        if ui.button("Import 2D Image (.png, .jpg, .bmp, .webp)...").clicked() {
+                            ui.close();
+                            self.import_2d_dialog();
                         }
                     });
 
-                    ui.add_space(10.0);
-
-                    // Transport + View Mode + Undo/Redo
-                    theme::seg_group(ui, |ui| {
-                        if !self.playing {
-                            if theme::icon_btn(ui, Icon::Play, false, Some(theme::OK_GREEN), "Play (F5)").clicked() {
-                                self.start_play();
-                            }
-                        } else {
-                            if theme::icon_btn(ui, if self.paused { Icon::Play } else { Icon::Pause }, self.paused, Some(theme::WARN), "Pause / Resume").clicked() {
-                                self.paused = !self.paused;
-                            }
-                            if theme::icon_btn(ui, Icon::Stop, false, Some(theme::DANGER), "Stop (Esc)").clicked() {
-                                self.stop_play();
-                            }
-                            if self.paused && theme::icon_btn(ui, Icon::Step, false, None, "Step 1 Frame").clicked() {
-                                if let Some(ref mut rt) = self.runtime {
-                                    rt.step(1.0 / 60.0);
+                    if self.workspace == Workspace::Scene {
+                        // Dimension toggle
+                        theme::seg_group(ui, |ui| {
+                            for (m, lbl) in [(DimensionMode::Mode3D, "3D"), (DimensionMode::Mode2D, "2D"), (DimensionMode::Hybrid, "2D+3D")] {
+                                if theme::seg_tab(ui, lbl, self.edited_project.mode == m) && !self.playing {
+                                    self.push_undo();
+                                    self.edited_project.mode = m;
                                 }
                             }
-                        }
-                    });
+                        });
 
-                    theme::seg_group(ui, |ui| {
-                        if theme::seg_tab(ui, "Editor", self.view_mode == RenderView::Editor) {
-                            self.view_mode = RenderView::Editor;
-                        }
-                        if theme::seg_tab(ui, "Game", self.view_mode == RenderView::GameCamera) {
-                            self.view_mode = RenderView::GameCamera;
-                        }
-                    });
+                        ui.menu_button(RichText::new("Templates").color(theme::MUTED).size(12.0), |ui| {
+                            for tpl in TEMPLATES {
+                                if ui.button(format!("{}  ({})", tpl.title, tpl.mode.label())).clicked() {
+                                    self.push_undo();
+                                    let (p, soul) = templates::build_template(tpl.id, Some(&self.edited_project.name));
+                                    self.edited_project = p;
+                                    self.stop_play();
+                                    self.selected_id = self.edited_project.nodes.first().map(|n| n.id.clone());
+                                    self.active_script_key = self.edited_project.scripts.keys().next().cloned().unwrap_or_default();
+                                    let _ = self.edited_project.save_to_dir(&self.project_dir);
+                                    let _ = memory::write_memory_file(&self.project_dir, "soul", &soul);
+                                    self.memory_soul = soul;
+                                    self.set_toast(format!("Loaded {}", tpl.title));
+                                    ui.close();
+                                }
+                            }
+                        });
 
-                    if !self.playing {
-                        if theme::icon_btn(ui, Icon::Undo, false, if self.undo_stack.is_empty() { Some(theme::MUTED2) } else { None }, "Undo (Ctrl+Z)").clicked() {
-                            self.undo();
+                        ui.add_space(6.0);
+
+                        // Transport + View Mode + Undo/Redo
+                        theme::seg_group(ui, |ui| {
+                            if !self.playing {
+                                if theme::icon_btn(ui, Icon::Play, false, Some(theme::OK_GREEN), "Play (F5)").clicked() {
+                                    self.start_play();
+                                }
+                            } else {
+                                if theme::icon_btn(ui, if self.paused { Icon::Play } else { Icon::Pause }, self.paused, Some(theme::WARN), "Pause / Resume").clicked() {
+                                    self.paused = !self.paused;
+                                }
+                                if theme::icon_btn(ui, Icon::Stop, false, Some(theme::DANGER), "Stop (Esc)").clicked() {
+                                    self.stop_play();
+                                }
+                                if self.paused && theme::icon_btn(ui, Icon::Step, false, None, "Step 1 Frame").clicked() {
+                                    if let Some(ref mut rt) = self.runtime {
+                                        rt.step(1.0 / 60.0);
+                                    }
+                                }
+                            }
+                        });
+
+                        theme::seg_group(ui, |ui| {
+                            if theme::seg_tab(ui, "Editor", self.view_mode == RenderView::Editor) {
+                                self.view_mode = RenderView::Editor;
+                            }
+                            if theme::seg_tab(ui, "Game", self.view_mode == RenderView::GameCamera) {
+                                self.view_mode = RenderView::GameCamera;
+                            }
+                        });
+
+                        if !self.playing {
+                            if theme::icon_btn(ui, Icon::Undo, false, if self.undo_stack.is_empty() { Some(theme::MUTED2) } else { None }, "Undo (Ctrl+Z)").clicked() {
+                                self.undo();
+                            }
+                            if theme::icon_btn(ui, Icon::Redo, false, if self.redo_stack.is_empty() { Some(theme::MUTED2) } else { None }, "Redo (Ctrl+Y)").clicked() {
+                                self.redo();
+                            }
                         }
-                        if theme::icon_btn(ui, Icon::Redo, false, if self.redo_stack.is_empty() { Some(theme::MUTED2) } else { None }, "Redo (Ctrl+Y)").clicked() {
-                            self.redo();
+                    } else if self.workspace == Workspace::Model3D {
+                        if theme::icon_btn(ui, Icon::Undo, false, if !self.modeler.can_undo() { Some(theme::MUTED2) } else { None }, "Undo 3D (Ctrl+Z)").clicked() {
+                            if self.modeler.undo() {
+                                self.set_toast("Undo 3D");
+                            }
                         }
+                        if theme::icon_btn(ui, Icon::Redo, false, if !self.modeler.can_redo() { Some(theme::MUTED2) } else { None }, "Redo 3D (Ctrl+Y)").clicked() {
+                            if self.modeler.redo() {
+                                self.set_toast("Redo 3D");
+                            }
+                        }
+                        theme::seg_group(ui, |ui| {
+                            if theme::seg_tab(ui, "Smooth", self.modeler.mesh.smooth_shading) {
+                                self.modeler.mesh.smooth_shading = true;
+                                self.modeler.mesh.touch();
+                            }
+                            if theme::seg_tab(ui, "Flat", !self.modeler.mesh.smooth_shading) {
+                                self.modeler.mesh.smooth_shading = false;
+                                self.modeler.mesh.touch();
+                            }
+                        });
+                    } else if self.workspace == Workspace::Draw2D {
+                        if theme::icon_btn(ui, Icon::Undo, false, None, "Undo 2D (Ctrl+Z)").clicked() {
+                            if self.painter.doc.undo() {
+                                self.set_toast("Undo 2D");
+                            }
+                        }
+                        if theme::icon_btn(ui, Icon::Redo, false, None, "Redo 2D (Ctrl+Y)").clicked() {
+                            if self.painter.doc.redo() {
+                                self.set_toast("Redo 2D");
+                            }
+                        }
+                        ui.label(
+                            RichText::new(format!("{}×{} px", self.painter.doc.width, self.painter.doc.height))
+                                .monospace()
+                                .color(theme::MUTED)
+                                .size(11.5),
+                        );
                     }
 
                     // Right CTA group: Export Web, Agents, Save, Command Palette
@@ -731,6 +960,97 @@ impl eframe::App for WinterStudio {
                 });
             });
 
+        // Workspace Dispatch: Model 3D Studio / Draw 2D Studio / Scene Engine
+        if self.workspace == Workspace::Model3D {
+            let elapsed = self.app_start.elapsed().as_secs_f32();
+            match self.modeler.ui(ui, &ctx, self.gpu_enabled, elapsed) {
+                ModelerAction::None => {}
+                ModelerAction::Toast(m) => self.set_toast(m),
+                ModelerAction::SendToScene {
+                    name,
+                    target_node_id,
+                    obj_data,
+                    color,
+                    metallic,
+                    roughness,
+                } => {
+                    self.push_undo();
+                    if let Some(tid) = target_node_id {
+                        if let Some(n) = self.edited_project.find_node_mut(&tid) {
+                            n.name = name.clone();
+                            n.mesh = MeshShape::CustomObj;
+                            n.obj_data = Some(obj_data);
+                            n.color = color;
+                            n.metallic = metallic;
+                            n.roughness = roughness;
+                            self.selected_id = Some(tid);
+                            self.workspace = Workspace::Scene;
+                            self.set_toast(format!("Updated `{name}` in Scene"));
+                        }
+                    } else {
+                        let mut node = SceneNode::new(name.clone(), NodeKind::Mesh3D);
+                        node.mesh = MeshShape::CustomObj;
+                        node.obj_data = Some(obj_data);
+                        node.position = Vec3::new(0.0, 1.0, 0.0);
+                        node.scale = Vec3::new(1.4, 1.4, 1.4);
+                        node.color = color;
+                        node.metallic = metallic;
+                        node.roughness = roughness;
+                        node.id = self.edited_project.unique_id(&name);
+                        let id = node.id.clone();
+                        self.edited_project.nodes.push(node);
+                        self.selected_id = Some(id);
+                        self.workspace = Workspace::Scene;
+                        self.set_toast(format!("Sent 3D model `{name}` to Scene"));
+                    }
+                }
+            }
+            if self.show_agents_modal {
+                self.ui_agents_modal(&ctx);
+            }
+            if self.show_palette {
+                self.ui_command_palette(&ctx);
+            }
+            return;
+        }
+
+        if self.workspace == Workspace::Draw2D {
+            match self.painter.ui(ui, &ctx, &self.project_dir) {
+                PainterAction::None => {}
+                PainterAction::Toast(m) => self.set_toast(m),
+                PainterAction::SendSpriteToScene {
+                    name,
+                    rel_path,
+                    width,
+                    height,
+                } => {
+                    self.sprite_textures.remove(&rel_path);
+                    self.push_undo();
+                    let mut node = SceneNode::new(name.clone(), NodeKind::Sprite2D);
+                    node.image_path = Some(rel_path);
+                    node.color = Color::WHITE;
+                    let max_d = width.max(height).max(1) as f32;
+                    let s = (220.0 / max_d).min(1.0);
+                    node.scale = Vec3::new((width as f32 * s).max(24.0), (height as f32 * s).max(24.0), 1.0);
+                    node.id = self.edited_project.unique_id(&name);
+                    let id = node.id.clone();
+                    self.edited_project.nodes.push(node);
+                    self.selected_id = Some(id);
+                    self.workspace = Workspace::Scene;
+                    self.set_toast(format!("Sent Sprite2D `{name}` to Scene"));
+                }
+            }
+            if self.show_agents_modal {
+                self.ui_agents_modal(&ctx);
+            }
+            if self.show_palette {
+                self.ui_command_palette(&ctx);
+            }
+            return;
+        }
+
+        self.ensure_sprite_textures(&ctx);
+
         // 2. Clean Tabbed Bottom Drawer
         let bottom_h = if self.bottom_open { 166.0 } else { 30.0 };
         egui::Panel::bottom("bottom_drawer")
@@ -775,6 +1095,54 @@ impl eframe::App for WinterStudio {
                         BottomTab::AgentFeed => self.ui_agent_feed(ui),
                     }
                 }
+            });
+
+        // 2b. Left 44px Pro Vertical Tool Rail (cohesive with Model 3D & Draw 2D)
+        egui::Panel::left("scene_tool_rail")
+            .exact_size(44.0)
+            .frame(
+                egui::Frame::NONE
+                    .fill(theme::BG1)
+                    .inner_margin(egui::Margin::symmetric(6, 10))
+                    .stroke(Stroke::new(1.0, theme::BORDER)),
+            )
+            .show(ui, |ui| {
+                ui.vertical_centered(|ui| {
+                    ui.spacing_mut().item_spacing.y = 6.0;
+                    if theme::icon_btn(ui, Icon::Select, self.gizmo_mode == GizmoMode::Select, None, "Select / Orbit (Q)").clicked() {
+                        self.gizmo_mode = GizmoMode::Select;
+                    }
+                    if theme::icon_btn(ui, Icon::Move, self.gizmo_mode == GizmoMode::Move, None, "Move (W · Shift+Drag)").clicked() {
+                        self.gizmo_mode = GizmoMode::Move;
+                    }
+                    if theme::icon_btn(ui, Icon::Rotate, self.gizmo_mode == GizmoMode::Rotate, None, "Rotate (E · Shift+Drag)").clicked() {
+                        self.gizmo_mode = GizmoMode::Rotate;
+                    }
+                    if theme::icon_btn(ui, Icon::Scale, self.gizmo_mode == GizmoMode::Scale, None, "Scale (R · Shift+Drag)").clicked() {
+                        self.gizmo_mode = GizmoMode::Scale;
+                    }
+                    ui.separator();
+                    if theme::icon_btn(ui, Icon::Grid, self.show_grid, None, "Toggle Ground Grid").clicked() {
+                        self.show_grid = !self.show_grid;
+                    }
+                    if theme::icon_btn(ui, Icon::Import, false, Some(theme::FROST), "Import 3D Model (.obj/.stl/.glb/.gltf)").clicked() {
+                        self.import_3d_dialog();
+                    }
+                    ui.separator();
+                    if theme::icon_btn(ui, Icon::Sculpt, false, None, "Open 3D Modeling Studio").clicked() {
+                        if let Some(ref id) = self.selected_id {
+                            if let Some(n) = self.edited_project.find_node(id) {
+                                if n.kind == NodeKind::Mesh3D {
+                                    self.modeler.load_from_scene_node(n);
+                                }
+                            }
+                        }
+                        self.workspace = Workspace::Model3D;
+                    }
+                    if theme::icon_btn(ui, Icon::Brush, false, None, "Open 2D Illustration Studio").clicked() {
+                        self.workspace = Workspace::Draw2D;
+                    }
+                });
             });
 
         // 3. Zero-Jump Left Hierarchical Scene Outliner
@@ -992,7 +1360,7 @@ impl eframe::App for WinterStudio {
                     (Mat4::identity(), Vec3::ZERO, 55.0_f32.to_radians())
                 };
 
-                // Hardware-accelerated egui::Painter overlay for 2D nodes, emissive halos, particles, gizmos, & HUD
+                // Hardware-accelerated egui::Painter overlay for 2D nodes, textured sprites, emissive halos, particles, gizmos, & HUD
                 if self.gpu_enabled {
                     let painter = ui.painter_at(vp_rect);
                     paint_gpu_overlays(
@@ -1008,6 +1376,7 @@ impl eframe::App for WinterStudio {
                         !self.playing && self.show_gizmos,
                         &hud,
                         parts,
+                        &self.sprite_textures,
                         time,
                     );
                 }
@@ -1224,6 +1593,7 @@ fn paint_gpu_overlays(
     show_gizmos: bool,
     hud_lines: &[String],
     particles: &[crate::physics::ParticleInstance],
+    sprite_textures: &HashMap<String, TextureHandle>,
     time: f32,
 ) {
     let w = vp_rect.width();
@@ -1386,7 +1756,11 @@ fn paint_gpu_overlays(
                 if n.emissive > 0.2 && proj.world.bloom_enabled {
                     p.rect_filled(rect.expand(6.0), (n.corner_radius + 6.0) * zoom, Color32::from_rgba_unmultiplied(r, g, b, 36));
                 }
-                p.rect_filled(rect, n.corner_radius * zoom, col);
+                if let Some(tex) = n.image_path.as_ref().and_then(|k| sprite_textures.get(k)) {
+                    p.image(tex.id(), rect, egui::Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), col);
+                } else {
+                    p.rect_filled(rect, n.corner_radius * zoom, col);
+                }
                 if is_sel {
                     p.rect_stroke(rect.expand(2.5), n.corner_radius * zoom, Stroke::new(1.5, theme::FROST), egui::StrokeKind::Outside);
                 }
@@ -1496,6 +1870,9 @@ impl WinterStudio {
             .map(|src| extract_exports(src))
             .unwrap_or_default();
 
+        let mut open_in_modeler: Option<SceneNode> = None;
+        let mut open_in_painter: Option<String> = None;
+
         let Some(node) = self.edited_project.find_node_mut(&sel_id) else {
             return;
         };
@@ -1562,6 +1939,10 @@ impl WinterStudio {
                     theme::pro_slider(ui, "Metallic", &mut node.metallic, 0.0..=1.0, 0.15);
                     theme::pro_slider(ui, "Roughness", &mut node.roughness, 0.05..=1.0, 0.45);
                     theme::pro_checkbox(ui, &mut node.wireframe, "Wireframe");
+                    ui.add_space(4.0);
+                    if theme::soft_btn(ui, "Edit Mesh in Model 3D Studio").clicked() {
+                        open_in_modeler = Some(node.clone());
+                    }
 
                     if node.mesh == MeshShape::Terrain {
                         ui.separator();
@@ -1577,6 +1958,21 @@ impl WinterStudio {
                             });
                             ui.add(egui::DragValue::new(&mut node.terrain_seed).speed(1.0));
                         });
+                    }
+                }
+
+                if node.kind == NodeKind::Sprite2D {
+                    let mut ip = node.image_path.clone().unwrap_or_default();
+                    ui.horizontal(|ui| {
+                        ui.allocate_ui(vec2(72.0, 18.0), |ui| {
+                            ui.label(RichText::new("Image").size(11.5).color(theme::MUTED));
+                        });
+                        if ui.add(egui::TextEdit::singleline(&mut ip).hint_text("assets/sprites/hero.png").desired_width(f32::INFINITY)).changed() {
+                            node.image_path = if ip.trim().is_empty() { None } else { Some(ip) };
+                        }
+                    });
+                    if theme::soft_btn(ui, "Edit in Draw 2D Studio").clicked() {
+                        open_in_painter = Some(node.image_path.clone().unwrap_or_default());
                     }
                 }
 
@@ -1634,6 +2030,18 @@ impl WinterStudio {
                 }
             });
         });
+
+        if let Some(n) = open_in_modeler {
+            self.modeler.load_from_scene_node(&n);
+            self.workspace = Workspace::Model3D;
+        }
+        if let Some(rel) = open_in_painter {
+            if !rel.is_empty() {
+                let p = self.project_dir.join(&rel);
+                let _ = self.painter.import_image(&p);
+            }
+            self.workspace = Workspace::Draw2D;
+        }
     }
 
     fn ui_script_editor(&mut self, ui: &mut egui::Ui) {
@@ -1906,6 +2314,11 @@ impl WinterStudio {
                 ui.separator();
                 let q = self.palette_query.to_ascii_lowercase();
                 let actions = [
+                    ("Open 3D Modeling & Sculpting Studio", "ws_model"),
+                    ("Open 2D Illustration & Sprite Studio", "ws_draw"),
+                    ("Switch to Scene Editor", "ws_scene"),
+                    ("Import 3D Model (.obj, .stl, .glb, .gltf)...", "import_3d"),
+                    ("Import 2D Image (.png, .jpg, .bmp, .webp)...", "import_2d"),
                     ("Play / Stop Simulation", "play"),
                     ("Export Playable HTML5 Web Game", "export"),
                     ("Connect AI Coding Agents", "agents"),
@@ -1923,6 +2336,11 @@ impl WinterStudio {
                     }
                     if theme::soft_btn(ui, label).clicked() {
                         match cmd {
+                            "ws_model" => self.workspace = Workspace::Model3D,
+                            "ws_draw" => self.workspace = Workspace::Draw2D,
+                            "ws_scene" => self.workspace = Workspace::Scene,
+                            "import_3d" => self.import_3d_dialog(),
+                            "import_2d" => self.import_2d_dialog(),
                             "play" => if self.playing { self.stop_play(); } else { self.start_play(); },
                             "export" => self.export_web(),
                             "agents" => self.show_agents_modal = true,
