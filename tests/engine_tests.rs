@@ -1,0 +1,142 @@
+use serde_json::json;
+use winter_engine::connect::{self, AgentKind};
+use winter_engine::math::{parse_color, parse_vec3, Color, Vec3};
+use winter_engine::ops;
+use winter_engine::physics::WorldRuntime;
+use winter_engine::render::{render_project, EditorCamera, RenderOptions, RenderView};
+use winter_engine::script::compile_script;
+use winter_engine::templates::{self, TEMPLATES};
+
+#[test]
+fn parses_summer_variants_and_json() {
+    assert_eq!(parse_vec3(&json!("Vector3(1.5, 2, -3)")), Some(Vec3::new(1.5, 2.0, -3.0)));
+    assert_eq!(parse_vec3(&json!([4, 5, 6])), Some(Vec3::new(4.0, 5.0, 6.0)));
+    assert_eq!(parse_color(&json!("#38BDF8")), Some(Color::from_u8(0x38, 0xBD, 0xF8, 255)));
+    assert_eq!(
+        parse_color(&json!("Color(0.5, 0.25, 1, 0.8)")),
+        Some(Color::rgba(0.5, 0.25, 1.0, 0.8))
+    );
+}
+
+#[test]
+fn all_templates_compile_and_render_cleanly() {
+    for tpl in TEMPLATES {
+        let (proj, soul) = templates::build_template(tpl.id, None);
+        assert!(!soul.is_empty());
+        let errs = WorldRuntime::validate_scripts(&proj);
+        assert!(errs.is_empty(), "template {} had script errors: {:?}", tpl.id, errs);
+
+        let mut rt = WorldRuntime::new(proj);
+        for _ in 0..10 {
+            rt.step(1.0 / 60.0);
+        }
+        assert!(rt.errors.is_empty(), "runtime errors in {}: {:?}", tpl.id, rt.errors);
+
+        let fb = render_project(
+            &rt.project,
+            &RenderOptions {
+                width: 320,
+                height: 180,
+                view: RenderView::GameCamera,
+                editor_cam: EditorCamera::default(),
+                selected_id: None,
+                show_grid: true,
+                show_gizmos: false,
+                hud_lines: &rt.hud_lines,
+                time: rt.time,
+            },
+        );
+        let png = fb.to_png_bytes().expect("png encode");
+        assert!(png.starts_with(b"\x89PNG"));
+        assert!(png.len() > 200);
+    }
+}
+
+#[test]
+fn winterscript_diagnostics_catch_syntax_errors() {
+    let bad = "fn on_ready() {\n  let x = \n}";
+    let err = compile_script(bad).expect_err("should fail");
+    assert!(err.line >= 2);
+}
+
+#[test]
+fn verification_ladder_runs_end_to_end() {
+    let tmp = std::env::temp_dir().join(format!("winter-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    // 1. Create project
+    let res = ops::execute_tool(
+        "winter_projects_create_local",
+        &json!({ "dir": ".", "template": "3d-platformer", "name": "test-frost" }),
+        &tmp,
+    )
+    .unwrap();
+    assert!(res.text.contains("test-frost"));
+
+    // 2. Add a node & update prop using Summer-style Vector3 string
+    ops::execute_tool(
+        "winter_add_node",
+        &json!({ "name": "IceBeacon", "kind": "Mesh3D", "mesh": "cone", "position": "Vector3(2, 1, 0)", "color": "#38bdf8" }),
+        &tmp,
+    )
+    .unwrap();
+
+    // 3. Diagnostics & script errors
+    let diag = ops::execute_tool("winter_get_diagnostics", &json!({}), &tmp).unwrap();
+    assert!(diag.text.contains("\"ok\": true"));
+
+    // 4. Screenshot returns PNG bytes & base64
+    let shot = ops::execute_tool("winter_screenshot", &json!({ "target": "game", "width": 320, "height": 180 }), &tmp).unwrap();
+    assert!(shot.image_base64.is_some());
+
+    // 5. Run verification with simulated right+jump input
+    let verify = ops::execute_tool(
+        "winter_run_verification",
+        &json!({
+            "actions": [
+                { "op": "press", "key": "d", "frames": 25 },
+                { "op": "tap", "key": "space" },
+                { "op": "step", "frames": 10 }
+            ],
+            "asserts": [
+                { "kind": "exists", "node": "player" },
+                { "kind": "pos_moved", "node": "player", "axis": "x", "min": 0.5 }
+            ]
+        }),
+        &tmp,
+    )
+    .unwrap();
+    assert!(verify.text.contains("\"ok\": true"), "verify output: {}", verify.text);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn project_scoped_agent_connector_writes_clean_configs() {
+    let tmp = std::env::temp_dir().join(format!("winter-conn-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    for kind in [AgentKind::ClaudeCode, AgentKind::Cursor, AgentKind::VsCode] {
+        let msg = connect::connect(kind, Some(&tmp), false).unwrap();
+        assert!(msg.contains("Connected"));
+    }
+    assert!(tmp.join(".mcp.json").exists());
+    assert!(tmp.join(".cursor").join("mcp.json").exists());
+    assert!(tmp.join(".vscode").join("mcp.json").exists());
+
+    // CLI-only mode writes AGENTS.md
+    let cli_msg = connect::connect(AgentKind::Codex, Some(&tmp), true).unwrap();
+    assert!(cli_msg.contains("AGENTS.md"));
+    assert!(tmp.join("AGENTS.md").exists());
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn ops_search_finds_relevant_tools() {
+    let matches = ops::search_ops("screenshot");
+    assert!(matches.iter().any(|m| m.slug == "winter_screenshot"));
+    assert!(!ops::search_ops("verify").is_empty());
+}

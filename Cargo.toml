@@ -1,0 +1,43 @@
+[package]
+name = "winter-engine"
+version = "0.1.0"
+edition = "2021"
+description = "Minimalist AI-native 2D and 3D game engine in pure Rust with frictionless one-setup connectors for all mainstream coding agents"
+license = "Unlicense"
+repository = "https://github.com/ahpah-dev/winter-engine"
+homepage = "https://github.com/ahpah-dev/winter-engine"
+keywords = ["game-engine", "ai", "mcp", "2d", "3d"]
+categories = ["game-engines", "command-line-utilities"]
+default-run = "winter"
+
+[features]
+default = ["gui"]
+gui = ["dep:eframe", "dep:rfd", "dep:rodio", "dep:cpal"]
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+png = "0.17"
+hound = "3"
+ab_glyph = "0.2"
+epaint_default_fonts = "0.38"
+eframe = { version = "0.38", optional = true }
+rfd = { version = "0.18", optional = true }
+rodio = { version = "0.23", optional = true, default-features = false, features = ["playback"] }
+cpal = { version = "0.18", optional = true }
+
+[[bin]]
+name = "winter"
+path = "src/main.rs"
+
+[profile.dev]
+opt-level = 2
+
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = true
