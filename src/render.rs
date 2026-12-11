@@ -1,11 +1,28 @@
-//! Upgraded pure-Rust 2D & 3D rasterizer: smooth normals, directional shadow map (PCF),
-//! procedural materials, Fresnel rim lighting, emissive bloom, simulated particles, and ray-picking.
+//! Pure-Rust 2D & 3D rasterizer: near-plane clipping, 512x512 9-tap soft PCF shadow map,
+//! ACES filmic tone mapping, 14 procedural/OBJ meshes, terrain heightmaps, bloom, particles, and picking.
 use crate::math::{Color, Mat4, Vec3};
 use crate::physics::{ray_aabb, ParticleInstance};
-use crate::scene::{DimensionMode, LightKind, MaterialPattern, MeshShape, NodeKind, Project, SceneNode};
+use crate::scene::{
+    parse_obj_triangles, sample_terrain_height, DimensionMode, LightKind, MaterialPattern, MeshShape, NodeKind,
+    Project, SceneNode,
+};
 use ab_glyph::{Font, FontRef, PxScale, ScaleFont};
 use std::path::Path;
 use std::sync::OnceLock;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GizmoMode {
+    Select,
+    Move,
+    Rotate,
+    Scale,
+}
+
+impl Default for GizmoMode {
+    fn default() -> Self {
+        Self::Move
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct EditorCamera {
@@ -55,6 +72,7 @@ pub struct RenderOptions<'a> {
     pub view: RenderView,
     pub editor_cam: EditorCamera,
     pub selected_id: Option<&'a str>,
+    pub gizmo_mode: GizmoMode,
     pub show_grid: bool,
     pub show_gizmos: bool,
     pub hud_lines: &'a [String],
@@ -290,14 +308,20 @@ fn ui_font_bytes() -> Option<&'static [u8]> {
     .as_deref()
 }
 
+#[inline]
+fn aces_channel(x: f32) -> f32 {
+    let x = x.max(0.0);
+    ((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14)).clamp(0.0, 1.0)
+}
+
 pub fn render_project(proj: &Project, opts: &RenderOptions) -> FrameBuffer {
     let w = opts.width.max(64);
     let h = opts.height.max(64);
     let mut fb = FrameBuffer::new(w, h);
 
-    // 1. Atmospheric Sky Gradient
+    // 1. Atmospheric Sky Gradient + Starfield
     for y in 0..h {
-        let t = (y as f32 / (h.max(2) - 1) as f32).powf(0.88);
+        let t = (y as f32 / (h.max(2) - 1) as f32).powf(0.92);
         let r = proj.world.sky_top.r * (1.0 - t) + proj.world.sky_bottom.r * t;
         let g = proj.world.sky_top.g * (1.0 - t) + proj.world.sky_bottom.g * t;
         let b = proj.world.sky_top.b * (1.0 - t) + proj.world.sky_bottom.b * t;
@@ -314,22 +338,35 @@ pub fn render_project(proj: &Project, opts: &RenderOptions) -> FrameBuffer {
         }
     }
 
-    // 2. 3D Pass (shadow map, sun disc, smooth shading, patterns, emissive bloom, gizmos)
+    if proj.world.show_stars && proj.world.sky_top.r + proj.world.sky_top.g + proj.world.sky_top.b < 0.7 {
+        let mut s = 0x1234_5678_9ABC_DEF0u64;
+        for _ in 0..48 {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let sx = ((s >> 32) as u32 % w) as i32;
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let sy = ((s >> 32) as u32 % (h / 2).max(1)) as i32;
+            let fade = 1.0 - (sy as f32 / (h as f32 * 0.55));
+            let br = (0.28 + ((s & 255) as f32 / 255.0) * 0.42) * fade.max(0.0);
+            fb.blend_pixel(sx, sy, 0.85, 0.93, 1.0, br);
+        }
+    }
+
+    // 2. 3D Pass
     let has_3d = proj.mode != DimensionMode::Mode2D
         || proj.nodes.iter().any(|n| matches!(n.kind, NodeKind::Mesh3D | NodeKind::Light3D | NodeKind::Camera3D));
     if has_3d {
         render_3d_pass(proj, opts, &mut fb);
     }
 
-    // 3. 2D Pass (drop shadows, crisp 2D shapes, particles, text)
+    // 3. 2D Pass
     render_2d_pass(proj, opts, &mut fb);
 
-    // 4. Runtime HUD overlay
+    // 4. Compact Runtime HUD overlay
     if !opts.hud_lines.is_empty() {
         let mut hy = 14.0;
         for line in opts.hud_lines {
             let bw = (line.len() as f32 * 6.9 + 20.0).min(w as f32 - 28.0);
-            fb.draw_rect_2d(14.0 + bw * 0.5, hy + 12.0, bw, 24.0, 6.0, Color::rgba(0.03, 0.06, 0.11, 0.78));
+            fb.draw_rect_2d(14.0 + bw * 0.5, hy + 12.0, bw, 24.0, 6.0, Color::rgba(0.03, 0.06, 0.11, 0.80));
             fb.draw_text(24.0, hy + 4.0, line, 14.0, Color::SNOW);
             hy += 30.0;
         }
@@ -365,7 +402,6 @@ pub fn pick_node_at(proj: &Project, opts: &RenderOptions, px: f32, py: f32) -> O
     let focal = (h * 0.5) / (cam.fov_rad * 0.5).tan();
     let dir_cam = Vec3::new((px - w * 0.5) / focal, (h * 0.5 - py) / focal, -1.0).normalized();
 
-    // Inverse rotation from view to world
     let inv_r = [
         [cam.view.m[0][0], cam.view.m[1][0], cam.view.m[2][0]],
         [cam.view.m[0][1], cam.view.m[1][1], cam.view.m[2][1]],
@@ -405,6 +441,61 @@ struct TriVertex {
     pos: Vec3,
     normal: Vec3,
     uv: [f32; 2],
+}
+
+#[derive(Clone, Copy)]
+struct ClipVert {
+    world: Vec3,
+    normal: Vec3,
+    view: Vec3,
+    uv: [f32; 2],
+}
+
+impl ClipVert {
+    fn lerp(self, o: Self, t: f32) -> Self {
+        Self {
+            world: self.world.lerp(o.world, t),
+            normal: self.normal.lerp(o.normal, t).normalized(),
+            view: self.view.lerp(o.view, t),
+            uv: [self.uv[0] + (o.uv[0] - self.uv[0]) * t, self.uv[1] + (o.uv[1] - self.uv[1]) * t],
+        }
+    }
+}
+
+/// Near-plane triangle clipper (`-view.z >= near`).
+fn clip_tri_near(tri: [ClipVert; 3], near: f32) -> [Option<[ClipVert; 3]>; 2] {
+    let mut inside = Vec::with_capacity(3);
+    let mut outside = Vec::with_capacity(3);
+    for v in tri {
+        if -v.view.z >= near {
+            inside.push(v);
+        } else {
+            outside.push(v);
+        }
+    }
+    match inside.len() {
+        3 => [Some(tri), None],
+        0 => [None, None],
+        1 => {
+            let a = inside[0];
+            let b = outside[0];
+            let c = outside[1];
+            let tb = (near - (-a.view.z)) / ((-b.view.z) - (-a.view.z));
+            let tc = (near - (-a.view.z)) / ((-c.view.z) - (-a.view.z));
+            [Some([a, a.lerp(b, tb), a.lerp(c, tc)]), None]
+        }
+        2 => {
+            let a = inside[0];
+            let b = inside[1];
+            let c = outside[0];
+            let ta = (near - (-a.view.z)) / ((-c.view.z) - (-a.view.z));
+            let tb = (near - (-b.view.z)) / ((-c.view.z) - (-b.view.z));
+            let ac = a.lerp(c, ta);
+            let bc = b.lerp(c, tb);
+            [Some([a, b, ac]), Some([b, bc, ac])]
+        }
+        _ => [None, None],
+    }
 }
 
 struct Camera3DView {
@@ -483,7 +574,7 @@ impl ShadowMap {
                 continue;
             }
             let model = proj.world_matrix(&node.id);
-            let tris = mesh_triangles(node.mesh);
+            let tris = node_triangles(node);
             for tri in &tris {
                 let w0 = model.transform_point(tri[0].pos);
                 let w1 = model.transform_point(tri[1].pos);
@@ -591,12 +682,12 @@ fn render_3d_pass(proj: &Project, opts: &RenderOptions, fb: &mut FrameBuffer) {
         });
     }
 
-    // Subtle atmospheric sun disc in sky
+    // Atmospheric sun halo
     if let Some(sun) = lights.iter().find(|l| l.kind == LightKind::Directional) {
         let sky_pt = cam.eye.add(sun.dir.scale(-80.0));
         if let Some((sx, sy, _)) = project_point(&cam.view, focal, w, h, sky_pt) {
-            fb.draw_radial_glow(sx, sy, 58.0, Color::rgba(0.85, 0.94, 1.0, 1.0), 0.32);
-            fb.draw_circle_2d(sx, sy, 10.0, Color::rgba(0.95, 0.98, 1.0, 0.65));
+            fb.draw_radial_glow(sx, sy, 64.0, Color::rgba(0.85, 0.94, 1.0, 1.0), 0.30);
+            fb.draw_circle_2d(sx, sy, 9.0, Color::rgba(0.96, 0.99, 1.0, 0.60));
         }
     }
 
@@ -615,9 +706,9 @@ fn render_3d_pass(proj: &Project, opts: &RenderOptions, fb: &mut FrameBuffer) {
         for i in -12..=12 {
             let f = i as f32 * 2.0;
             let col = if i == 0 {
-                Color::rgba(0.22, 0.74, 0.97, 0.35)
+                Color::rgba(0.22, 0.74, 0.97, 0.34)
             } else {
-                Color::rgba(0.38, 0.50, 0.66, 0.16)
+                Color::rgba(0.38, 0.50, 0.66, 0.14)
             };
             draw_line_3d(fb, &cam.view, focal, Vec3::new(f, gy, -24.0), Vec3::new(f, gy, 24.0), col);
             draw_line_3d(fb, &cam.view, focal, Vec3::new(-24.0, gy, f), Vec3::new(24.0, gy, f), col);
@@ -631,7 +722,7 @@ fn render_3d_pass(proj: &Project, opts: &RenderOptions, fb: &mut FrameBuffer) {
         }
         match node.kind {
             NodeKind::Mesh3D => {
-                let tris = mesh_triangles(node.mesh);
+                let tris = node_triangles(node);
                 let model = proj.world_matrix(&node.id);
                 let is_sel = opts.selected_id == Some(node.id.as_str());
                 rasterize_mesh(
@@ -655,7 +746,7 @@ fn render_3d_pass(proj: &Project, opts: &RenderOptions, fb: &mut FrameBuffer) {
                     } else {
                         Color::ICE
                     };
-                    fb.draw_circle_2d(sx, sy, 5.5, c);
+                    fb.draw_circle_2d(sx, sy, 5.0, c);
                     fb.draw_text(sx + 8.0, sy - 7.0, &node.name, 11.5, c);
                 }
             }
@@ -663,16 +754,21 @@ fn render_3d_pass(proj: &Project, opts: &RenderOptions, fb: &mut FrameBuffer) {
         }
     }
 
-    // Emissive bloom halos + 3D simulated particles
+    // Emissive bloom halos + point light glow + simulated 3D particles
     if proj.world.bloom_enabled {
         for node in &proj.nodes {
-            if !proj.is_effectively_visible(&node.id) || node.emissive < 0.25 {
+            if !proj.is_effectively_visible(&node.id) {
+                continue;
+            }
+            let is_point_light = node.kind == NodeKind::Light3D && node.light_kind == LightKind::Point;
+            if node.emissive < 0.25 && !is_point_light {
                 continue;
             }
             let wp = proj.world_position(&node.id);
             if let Some((sx, sy, depth)) = project_point(&cam.view, focal, w, h, wp) {
-                let rad = (120.0 / depth.max(1.5)).clamp(12.0, 52.0);
-                fb.draw_radial_glow(sx, sy, rad, node.color, (node.emissive * 0.28).min(0.45));
+                let rad = (120.0 / depth.max(1.5)).clamp(12.0, 56.0);
+                let strg = if is_point_light { 0.35 } else { (node.emissive * 0.28).min(0.45) };
+                fb.draw_radial_glow(sx, sy, rad, node.color, strg);
             }
         }
     }
@@ -688,7 +784,6 @@ fn render_3d_pass(proj: &Project, opts: &RenderOptions, fb: &mut FrameBuffer) {
         }
     }
 
-    // Preview particles in Editor mode when not playing
     if opts.particles.is_empty() {
         for node in &proj.nodes {
             if !proj.is_effectively_visible(&node.id) || node.kind != NodeKind::Particles {
@@ -708,17 +803,51 @@ fn render_3d_pass(proj: &Project, opts: &RenderOptions, fb: &mut FrameBuffer) {
         }
     }
 
-    // Transform axis gizmo on selected 3D node
+    // Crisp Transform Gizmo on selected 3D node
     if opts.show_gizmos {
         if let Some(sel_id) = opts.selected_id {
             if let Some(sel) = proj.find_node(sel_id) {
                 if !sel.kind.is_2d() {
-                    let wp = proj.world_position(sel_id);
-                    draw_line_3d(fb, &cam.view, focal, wp, wp.add(Vec3::new(1.6, 0.0, 0.0)), Color::rgba(0.97, 0.35, 0.35, 0.95));
-                    draw_line_3d(fb, &cam.view, focal, wp, wp.add(Vec3::new(0.0, 1.6, 0.0)), Color::rgba(0.32, 0.90, 0.52, 0.95));
-                    draw_line_3d(fb, &cam.view, focal, wp, wp.add(Vec3::new(0.0, 0.0, 1.6)), Color::rgba(0.35, 0.72, 1.0, 0.95));
+                    draw_3d_gizmo(fb, &cam.view, focal, proj.world_position(sel_id), opts.gizmo_mode);
                 }
             }
+        }
+    }
+}
+
+fn draw_3d_gizmo(fb: &mut FrameBuffer, view: &Mat4, focal: f32, wp: Vec3, mode: GizmoMode) {
+    let w = fb.width as f32;
+    let h = fb.height as f32;
+    let axes = [
+        (Vec3::new(1.75, 0.0, 0.0), Color::rgba(0.96, 0.32, 0.34, 0.96)),
+        (Vec3::new(0.0, 1.75, 0.0), Color::rgba(0.28, 0.88, 0.50, 0.96)),
+        (Vec3::new(0.0, 0.0, 1.75), Color::rgba(0.30, 0.68, 1.0, 0.96)),
+    ];
+    for (dir, col) in axes {
+        let end = wp.add(dir);
+        draw_line_3d(fb, view, focal, wp, end, col);
+        if let Some((ex, ey, _)) = project_point(view, focal, w, h, end) {
+            match mode {
+                GizmoMode::Scale => fb.draw_rect_2d(ex, ey, 7.0, 7.0, 1.5, col),
+                GizmoMode::Rotate => fb.draw_circle_2d(ex, ey, 4.5, col),
+                _ => fb.draw_circle_2d(ex, ey, 3.8, col),
+            }
+        }
+    }
+    if mode == GizmoMode::Rotate {
+        let segs = 20;
+        let rad = 1.4;
+        for i in 0..segs {
+            let a0 = (i as f32 / segs as f32) * std::f32::consts::TAU;
+            let a1 = ((i + 1) as f32 / segs as f32) * std::f32::consts::TAU;
+            draw_line_3d(
+                fb,
+                view,
+                focal,
+                wp.add(Vec3::new(a0.cos() * rad, 0.0, a0.sin() * rad)),
+                wp.add(Vec3::new(a1.cos() * rad, 0.0, a1.sin() * rad)),
+                Color::rgba(0.28, 0.88, 0.50, 0.55),
+            );
         }
     }
 }
@@ -773,116 +902,123 @@ fn rasterize_mesh(
 ) {
     let w = fb.width as f32;
     let h = fb.height as f32;
+    let two_sided = matches!(node.mesh, MeshShape::Plane | MeshShape::Terrain | MeshShape::CustomObj);
 
     for tri in tris {
         let w0 = model.transform_point(tri[0].pos);
         let w1 = model.transform_point(tri[1].pos);
         let w2 = model.transform_point(tri[2].pos);
-
         let n0 = model.transform_dir(tri[0].normal).normalized();
         let n1 = model.transform_dir(tri[1].normal).normalized();
         let n2 = model.transform_dir(tri[2].normal).normalized();
+        let cv = [
+            ClipVert { world: w0, normal: n0, view: cam.view.transform_point(w0), uv: tri[0].uv },
+            ClipVert { world: w1, normal: n1, view: cam.view.transform_point(w1), uv: tri[1].uv },
+            ClipVert { world: w2, normal: n2, view: cam.view.transform_point(w2), uv: tri[2].uv },
+        ];
 
-        let v0 = cam.view.transform_point(w0);
-        let v1 = cam.view.transform_point(w1);
-        let v2 = cam.view.transform_point(w2);
+        for clipped in clip_tri_near(cv, 0.22).into_iter().flatten() {
+            let z0 = -clipped[0].view.z;
+            let z1 = -clipped[1].view.z;
+            let z2 = -clipped[2].view.z;
 
-        let z0 = -v0.z;
-        let z1 = -v1.z;
-        let z2 = -v2.z;
-        if z0 <= 0.2 || z1 <= 0.2 || z2 <= 0.2 {
-            continue;
-        }
+            let p0 = [w * 0.5 + (clipped[0].view.x / z0) * focal, h * 0.5 - (clipped[0].view.y / z0) * focal];
+            let p1 = [w * 0.5 + (clipped[1].view.x / z1) * focal, h * 0.5 - (clipped[1].view.y / z1) * focal];
+            let p2 = [w * 0.5 + (clipped[2].view.x / z2) * focal, h * 0.5 - (clipped[2].view.y / z2) * focal];
 
-        let p0 = [w * 0.5 + (v0.x / z0) * focal, h * 0.5 - (v0.y / z0) * focal];
-        let p1 = [w * 0.5 + (v1.x / z1) * focal, h * 0.5 - (v1.y / z1) * focal];
-        let p2 = [w * 0.5 + (v2.x / z2) * focal, h * 0.5 - (v2.y / z2) * focal];
+            let area = (p1[0] - p0[0]) * (p2[1] - p0[1]) - (p1[1] - p0[1]) * (p2[0] - p0[0]);
+            if !two_sided && !node.wireframe && area >= 0.0 {
+                continue;
+            }
+            if area.abs() < 0.05 {
+                continue;
+            }
 
-        let area = (p1[0] - p0[0]) * (p2[1] - p0[1]) - (p1[1] - p0[1]) * (p2[0] - p0[0]);
-        if node.mesh != MeshShape::Plane && !node.wireframe && area >= 0.0 {
-            continue;
-        }
-        if area.abs() < 0.05 {
-            continue;
-        }
+            fb.triangles_drawn += 1;
 
-        fb.triangles_drawn += 1;
+            if node.wireframe {
+                fb.draw_line_2d(p0[0], p0[1], p1[0], p1[1], node.color);
+                fb.draw_line_2d(p1[0], p1[1], p2[0], p2[1], node.color);
+                fb.draw_line_2d(p2[0], p2[1], p0[0], p0[1], node.color);
+                continue;
+            }
 
-        if node.wireframe {
-            fb.draw_line_2d(p0[0], p0[1], p1[0], p1[1], node.color);
-            fb.draw_line_2d(p1[0], p1[1], p2[0], p2[1], node.color);
-            fb.draw_line_2d(p2[0], p2[1], p0[0], p0[1], node.color);
-            continue;
-        }
+            let min_x = p0[0].min(p1[0]).min(p2[0]).floor().max(0.0) as i32;
+            let max_x = p0[0].max(p1[0]).max(p2[0]).ceil().min(w - 1.0) as i32;
+            let min_y = p0[1].min(p1[1]).min(p2[1]).floor().max(0.0) as i32;
+            let max_y = p0[1].max(p1[1]).max(p2[1]).ceil().min(h - 1.0) as i32;
 
-        let min_x = p0[0].min(p1[0]).min(p2[0]).floor().max(0.0) as i32;
-        let max_x = p0[0].max(p1[0]).max(p2[0]).ceil().min(w - 1.0) as i32;
-        let min_y = p0[1].min(p1[1]).min(p2[1]).floor().max(0.0) as i32;
-        let max_y = p0[1].max(p1[1]).max(p2[1]).ceil().min(h - 1.0) as i32;
+            let inv_area = 1.0 / area;
+            for y in min_y..=max_y {
+                let py = y as f32 + 0.5;
+                for x in min_x..=max_x {
+                    let px = x as f32 + 0.5;
+                    let w_0 = ((p1[0] - px) * (p2[1] - py) - (p1[1] - py) * (p2[0] - px)) * inv_area;
+                    let w_1 = ((p2[0] - px) * (p0[1] - py) - (p2[1] - py) * (p0[0] - px)) * inv_area;
+                    let w_2 = 1.0 - w_0 - w_1;
+                    if w_0 >= -1e-4 && w_1 >= -1e-4 && w_2 >= -1e-4 {
+                        let inv_z = w_0 / z0 + w_1 / z1 + w_2 / z2;
+                        if inv_z > 1e-6 {
+                            let depth = 1.0 / inv_z;
+                            let pidx = (y as u32 * fb.width + x as u32) as usize;
+                            if depth < fb.depth[pidx] {
+                                let b0 = (w_0 / z0) * depth;
+                                let b1 = (w_1 / z1) * depth;
+                                let b2 = (w_2 / z2) * depth;
+                                let wpos = Vec3::new(
+                                    clipped[0].world.x * b0 + clipped[1].world.x * b1 + clipped[2].world.x * b2,
+                                    clipped[0].world.y * b0 + clipped[1].world.y * b1 + clipped[2].world.y * b2,
+                                    clipped[0].world.z * b0 + clipped[1].world.z * b1 + clipped[2].world.z * b2,
+                                );
+                                let wn = Vec3::new(
+                                    clipped[0].normal.x * b0 + clipped[1].normal.x * b1 + clipped[2].normal.x * b2,
+                                    clipped[0].normal.y * b0 + clipped[1].normal.y * b1 + clipped[2].normal.y * b2,
+                                    clipped[0].normal.z * b0 + clipped[1].normal.z * b1 + clipped[2].normal.z * b2,
+                                )
+                                .normalized();
+                                let uv = [
+                                    clipped[0].uv[0] * b0 + clipped[1].uv[0] * b1 + clipped[2].uv[0] * b2,
+                                    clipped[0].uv[1] * b0 + clipped[1].uv[1] * b1 + clipped[2].uv[1] * b2,
+                                ];
 
-        let inv_area = 1.0 / area;
-        for y in min_y..=max_y {
-            let py = y as f32 + 0.5;
-            for x in min_x..=max_x {
-                let px = x as f32 + 0.5;
-                let w_0 = ((p1[0] - px) * (p2[1] - py) - (p1[1] - py) * (p2[0] - px)) * inv_area;
-                let w_1 = ((p2[0] - px) * (p0[1] - py) - (p2[1] - py) * (p0[0] - px)) * inv_area;
-                let w_2 = 1.0 - w_0 - w_1;
-                if w_0 >= -1e-4 && w_1 >= -1e-4 && w_2 >= -1e-4 {
-                    let inv_z = w_0 / z0 + w_1 / z1 + w_2 / z2;
-                    if inv_z > 1e-6 {
-                        let depth = 1.0 / inv_z;
-                        let pidx = (y as u32 * fb.width + x as u32) as usize;
-                        if depth < fb.depth[pidx] {
-                            // Perspective-correct attributes
-                            let b0 = (w_0 / z0) * depth;
-                            let b1 = (w_1 / z1) * depth;
-                            let b2 = (w_2 / z2) * depth;
-                            let wpos = Vec3::new(
-                                w0.x * b0 + w1.x * b1 + w2.x * b2,
-                                w0.y * b0 + w1.y * b1 + w2.y * b2,
-                                w0.z * b0 + w1.z * b1 + w2.z * b2,
-                            );
-                            let wn = Vec3::new(
-                                n0.x * b0 + n1.x * b1 + n2.x * b2,
-                                n0.y * b0 + n1.y * b1 + n2.y * b2,
-                                n0.z * b0 + n1.z * b1 + n2.z * b2,
-                            )
-                            .normalized();
-                            let uv = [
-                                tri[0].uv[0] * b0 + tri[1].uv[0] * b1 + tri[2].uv[0] * b2,
-                                tri[0].uv[1] * b0 + tri[1].uv[1] * b1 + tri[2].uv[1] * b2,
-                            ];
-
-                            let base = eval_material_color(node, wpos, uv);
-                            let shaded = if node.unlit {
-                                base
-                            } else {
-                                shade_surface(wpos, wn, cam.eye, base, node, lights, shadow_map, proj)
-                            };
-                            let rgb = [
-                                (shaded.r.clamp(0.0, 1.0) * 255.0) as u8,
-                                (shaded.g.clamp(0.0, 1.0) * 255.0) as u8,
-                                (shaded.b.clamp(0.0, 1.0) * 255.0) as u8,
-                            ];
-                            fb.set_pixel_depth(x, y, depth, rgb);
+                                let base = eval_material_color(node, wpos, uv);
+                                let shaded = if node.unlit {
+                                    base
+                                } else {
+                                    shade_surface(wpos, wn, cam.eye, base, node, lights, shadow_map, proj)
+                                };
+                                let (rr, gg, bb) = if proj.world.aces_tonemap {
+                                    (aces_channel(shaded.r), aces_channel(shaded.g), aces_channel(shaded.b))
+                                } else {
+                                    (shaded.r.clamp(0.0, 1.0), shaded.g.clamp(0.0, 1.0), shaded.b.clamp(0.0, 1.0))
+                                };
+                                fb.set_pixel_depth(x, y, depth, [(rr * 255.0) as u8, (gg * 255.0) as u8, (bb * 255.0) as u8]);
+                            }
                         }
                     }
                 }
             }
-        }
 
-        if selected {
-            let sel_col = Color::rgba(0.49, 0.83, 0.99, 0.40);
-            fb.draw_line_2d(p0[0], p0[1], p1[0], p1[1], sel_col);
-            fb.draw_line_2d(p1[0], p1[1], p2[0], p2[1], sel_col);
-            fb.draw_line_2d(p2[0], p2[1], p0[0], p0[1], sel_col);
+            if selected {
+                let sel_col = Color::rgba(0.49, 0.83, 0.99, 0.36);
+                fb.draw_line_2d(p0[0], p0[1], p1[0], p1[1], sel_col);
+                fb.draw_line_2d(p1[0], p1[1], p2[0], p2[1], sel_col);
+                fb.draw_line_2d(p2[0], p2[1], p0[0], p0[1], sel_col);
+            }
         }
     }
 }
 
 #[inline]
 fn eval_material_color(node: &SceneNode, wpos: Vec3, _uv: [f32; 2]) -> Color {
+    // Altitude snow/slate blending on Terrain
+    if node.mesh == MeshShape::Terrain {
+        let h_norm = ((wpos.y - node.position.y) / node.terrain_height.max(0.5) * 0.5 + 0.5).clamp(0.0, 1.0);
+        let rock = Color::rgba(0.24, 0.31, 0.42, 1.0);
+        let snow = node.color;
+        return rock.lerp(snow, (h_norm * 1.35 - 0.15).clamp(0.0, 1.0));
+    }
+
     let sec = node.secondary_color.unwrap_or_else(|| {
         Color::rgba(
             (node.color.r * 0.78).clamp(0.0, 1.0),
@@ -896,24 +1032,15 @@ fn eval_material_color(node: &SceneNode, wpos: Vec3, _uv: [f32; 2]) -> Color {
         MaterialPattern::Checker => {
             let cx = (wpos.x * 0.5).floor() as i32;
             let cz = (wpos.z * 0.5).floor() as i32;
-            if (cx + cz).rem_euclid(2) == 0 {
-                node.color
-            } else {
-                sec
-            }
+            if (cx + cz).rem_euclid(2) == 0 { node.color } else { sec }
         }
         MaterialPattern::Grid => {
             let fx = (wpos.x * 0.5).rem_euclid(1.0);
             let fz = (wpos.z * 0.5).rem_euclid(1.0);
-            if fx < 0.045 || fz < 0.045 {
-                sec
-            } else {
-                node.color
-            }
+            if fx < 0.045 || fz < 0.045 { sec } else { node.color }
         }
         MaterialPattern::Stripes => {
-            let s = ((wpos.x + wpos.z) * 1.2).sin();
-            if s > 0.0 { node.color } else { sec }
+            if ((wpos.x + wpos.z) * 1.2).sin() > 0.0 { node.color } else { sec }
         }
         MaterialPattern::Frost => {
             let ripple = ((wpos.x * 1.3).sin() * (wpos.z * 1.3).cos() * 0.5 + 0.5).clamp(0.0, 1.0);
@@ -934,15 +1061,15 @@ fn shade_surface(
     proj: &Project,
 ) -> Color {
     let view_dir = eye.sub(pos).normalized();
-    if normal.dot(view_dir) < 0.0 && node.mesh == MeshShape::Plane {
+    if normal.dot(view_dir) < 0.0 && matches!(node.mesh, MeshShape::Plane | MeshShape::Terrain) {
         normal = normal.scale(-1.0);
     }
 
     let amb = proj.world.ambient_strength;
     let hemi = 0.5 + 0.5 * normal.y;
-    let mut r = base.r * proj.world.ambient_color.r * amb * (0.75 + 0.35 * hemi);
-    let mut g = base.g * proj.world.ambient_color.g * amb * (0.75 + 0.35 * hemi);
-    let mut b = base.b * proj.world.ambient_color.b * amb * (0.75 + 0.35 * hemi);
+    let mut r = base.r * proj.world.ambient_color.r * amb * (0.72 + 0.38 * hemi);
+    let mut g = base.g * proj.world.ambient_color.g * amb * (0.72 + 0.38 * hemi);
+    let mut b = base.b * proj.world.ambient_color.b * amb * (0.72 + 0.38 * hemi);
 
     let shininess = ((1.0 - node.roughness).clamp(0.05, 0.98) * 64.0).max(6.0);
     for (idx, l) in lights.iter().enumerate() {
@@ -972,8 +1099,7 @@ fn shade_surface(
         b += base.b * l.color.b * diff + l.color.b * spec * l.intensity;
     }
 
-    // Crisp Fresnel rim highlight
-    let fresnel = (1.0 - normal.dot(view_dir).abs()).clamp(0.0, 1.0).powf(3.0) * 0.18;
+    let fresnel = (1.0 - normal.dot(view_dir).abs()).clamp(0.0, 1.0).powf(3.0) * 0.16;
     r += proj.world.ambient_color.r * fresnel;
     g += proj.world.ambient_color.g * fresnel;
     b += proj.world.ambient_color.b * fresnel;
@@ -985,7 +1111,7 @@ fn shade_surface(
     }
 
     let dist = eye.dist(pos);
-    let fog = (1.0 - (-dist * proj.world.fog_density).exp()).clamp(0.0, 0.72);
+    let fog = (1.0 - (-dist * proj.world.fog_density).exp()).clamp(0.0, 0.70);
     r = r * (1.0 - fog) + proj.world.fog_color.r * fog;
     g = g * (1.0 - fog) + proj.world.fog_color.g * fog;
     b = b * (1.0 - fog) + proj.world.fog_color.b * fog;
@@ -1055,19 +1181,12 @@ fn render_2d_pass(proj: &Project, opts: &RenderOptions, fb: &mut FrameBuffer) {
                     draw_rect_outline(fb, sx, sy, rad * 2.0 + 4.0, rad * 2.0 + 4.0, Color::FROST);
                 }
             }
-            NodeKind::Text2D => {
-                fb.draw_text(sx, sy, &node.text, node.font_size * zoom, node.color);
-            }
-            NodeKind::Camera2D if opts.show_gizmos => {
-                let vw = 320.0 * zoom;
-                let vh = 180.0 * zoom;
-                draw_rect_outline(fb, sx, sy, vw, vh, Color::ICE);
-            }
+            NodeKind::Text2D => fb.draw_text(sx, sy, &node.text, node.font_size * zoom, node.color),
+            NodeKind::Camera2D if opts.show_gizmos => draw_rect_outline(fb, sx, sy, 320.0 * zoom, 180.0 * zoom, Color::ICE),
             _ => {}
         }
     }
 
-    // Simulated 2D particles
     for p in opts.particles {
         if !p.is_2d {
             continue;
@@ -1089,8 +1208,28 @@ fn draw_rect_outline(fb: &mut FrameBuffer, cx: f32, cy: f32, w: f32, h: f32, c: 
     fb.draw_line_2d(x0, y1, x0, y0, c);
 }
 
-fn mesh_triangles(shape: MeshShape) -> Vec<[TriVertex; 3]> {
-    match shape {
+fn node_triangles(node: &SceneNode) -> Vec<[TriVertex; 3]> {
+    match node.mesh {
+        MeshShape::Terrain => terrain_tris(node.terrain_subdiv.clamp(6, 36) as usize, node.terrain_seed, node.terrain_height, node.scale),
+        MeshShape::CustomObj => {
+            if let Some(ref src) = node.obj_data {
+                let raw = parse_obj_triangles(src);
+                if !raw.is_empty() {
+                    return raw
+                        .into_iter()
+                        .map(|[a, b, c]| {
+                            let n = b.sub(a).cross(c.sub(a)).normalized();
+                            [
+                                TriVertex { pos: a, normal: n, uv: [0.0, 0.0] },
+                                TriVertex { pos: b, normal: n, uv: [1.0, 0.0] },
+                                TriVertex { pos: c, normal: n, uv: [0.5, 1.0] },
+                            ]
+                        })
+                        .collect();
+                }
+            }
+            box_tris(0.5)
+        }
         MeshShape::Plane => {
             let n = Vec3::UP;
             let a = TriVertex { pos: Vec3::new(-0.5, 0.0, -0.5), normal: n, uv: [0.0, 0.0] };
@@ -1105,19 +1244,56 @@ fn mesh_triangles(shape: MeshShape) -> Vec<[TriVertex; 3]> {
         MeshShape::Sphere => sphere_tris(14, 10),
         MeshShape::Capsule => capsule_tris(14, 8),
         MeshShape::Torus => torus_tris(16, 10),
+        MeshShape::Wedge => wedge_tris(),
+        MeshShape::Arch => arch_tris(),
+        MeshShape::Stairs => stairs_tris(5),
+        MeshShape::Tree => tree_tris(),
+        MeshShape::Rock => rock_tris(),
     }
 }
 
-fn box_tris(h: f32) -> Vec<[TriVertex; 3]> {
+fn terrain_tris(subdiv: usize, seed: u64, amp: f32, scale: Vec3) -> Vec<[TriVertex; 3]> {
+    let sx = scale.x.abs().max(1.0);
+    let sz = scale.z.abs().max(1.0);
+    let sy = scale.y.abs().max(0.1);
+    let mut out = Vec::with_capacity(subdiv * subdiv * 2);
+    let sample = |ix: usize, iz: usize| -> TriVertex {
+        let u = ix as f32 / subdiv as f32;
+        let v = iz as f32 / subdiv as f32;
+        let lx = u - 0.5;
+        let lz = v - 0.5;
+        let wx = lx * sx;
+        let wz = lz * sz;
+        let h = sample_terrain_height(wx, wz, seed, amp);
+        let eps = 0.25;
+        let hx = sample_terrain_height(wx + eps, wz, seed, amp) - sample_terrain_height(wx - eps, wz, seed, amp);
+        let hz = sample_terrain_height(wx, wz + eps, seed, amp) - sample_terrain_height(wx, wz - eps, seed, amp);
+        let n = Vec3::new(-hx, 2.0 * eps, -hz).normalized();
+        TriVertex { pos: Vec3::new(lx, h / sy, lz), normal: n, uv: [u, v] }
+    };
+    for iz in 0..subdiv {
+        for ix in 0..subdiv {
+            let a = sample(ix, iz);
+            let b = sample(ix + 1, iz);
+            let c = sample(ix + 1, iz + 1);
+            let d = sample(ix, iz + 1);
+            out.push([a, c, b]);
+            out.push([a, d, c]);
+        }
+    }
+    out
+}
+
+fn push_box_offset(out: &mut Vec<[TriVertex; 3]>, center: Vec3, half: Vec3) {
     let p = [
-        Vec3::new(-h, -h, -h),
-        Vec3::new(h, -h, -h),
-        Vec3::new(h, h, -h),
-        Vec3::new(-h, h, -h),
-        Vec3::new(-h, -h, h),
-        Vec3::new(h, -h, h),
-        Vec3::new(h, h, h),
-        Vec3::new(-h, h, h),
+        Vec3::new(center.x - half.x, center.y - half.y, center.z - half.z),
+        Vec3::new(center.x + half.x, center.y - half.y, center.z - half.z),
+        Vec3::new(center.x + half.x, center.y + half.y, center.z - half.z),
+        Vec3::new(center.x - half.x, center.y + half.y, center.z - half.z),
+        Vec3::new(center.x - half.x, center.y - half.y, center.z + half.z),
+        Vec3::new(center.x + half.x, center.y - half.y, center.z + half.z),
+        Vec3::new(center.x + half.x, center.y + half.y, center.z + half.z),
+        Vec3::new(center.x - half.x, center.y + half.y, center.z + half.z),
     ];
     let quads = [
         ([4, 5, 6, 7], Vec3::new(0.0, 0.0, 1.0)),
@@ -1127,7 +1303,6 @@ fn box_tris(h: f32) -> Vec<[TriVertex; 3]> {
         ([7, 6, 2, 3], Vec3::new(0.0, 1.0, 0.0)),
         ([0, 1, 5, 4], Vec3::new(0.0, -1.0, 0.0)),
     ];
-    let mut out = Vec::with_capacity(12);
     for (q, n) in quads {
         let v0 = TriVertex { pos: p[q[0]], normal: n, uv: [0.0, 0.0] };
         let v1 = TriVertex { pos: p[q[1]], normal: n, uv: [1.0, 0.0] };
@@ -1136,7 +1311,101 @@ fn box_tris(h: f32) -> Vec<[TriVertex; 3]> {
         out.push([v0, v1, v2]);
         out.push([v0, v2, v3]);
     }
+}
+
+fn box_tris(h: f32) -> Vec<[TriVertex; 3]> {
+    let mut out = Vec::with_capacity(12);
+    push_box_offset(&mut out, Vec3::ZERO, Vec3::new(h, h, h));
     out
+}
+
+fn wedge_tris() -> Vec<[TriVertex; 3]> {
+    let h = 0.5;
+    let blf = Vec3::new(-h, -h, h);
+    let brf = Vec3::new(h, -h, h);
+    let blb = Vec3::new(-h, -h, -h);
+    let brb = Vec3::new(h, -h, -h);
+    let tlb = Vec3::new(-h, h, -h);
+    let trb = Vec3::new(h, h, -h);
+    let tri = |a: Vec3, b: Vec3, c: Vec3| {
+        let n = b.sub(a).cross(c.sub(a)).normalized();
+        [
+            TriVertex { pos: a, normal: n, uv: [0.0, 0.0] },
+            TriVertex { pos: b, normal: n, uv: [1.0, 0.0] },
+            TriVertex { pos: c, normal: n, uv: [0.5, 1.0] },
+        ]
+    };
+    vec![
+        tri(blf, brf, trb),
+        tri(blf, trb, tlb),
+        tri(brb, blb, tlb),
+        tri(brb, tlb, trb),
+        tri(blb, blf, tlb),
+        tri(brf, brb, trb),
+        tri(blb, brb, brf),
+        tri(blb, brf, blf),
+    ]
+}
+
+fn arch_tris() -> Vec<[TriVertex; 3]> {
+    let mut out = Vec::new();
+    push_box_offset(&mut out, Vec3::new(-0.36, 0.0, 0.0), Vec3::new(0.14, 0.5, 0.22));
+    push_box_offset(&mut out, Vec3::new(0.36, 0.0, 0.0), Vec3::new(0.14, 0.5, 0.22));
+    push_box_offset(&mut out, Vec3::new(0.0, 0.40, 0.0), Vec3::new(0.50, 0.12, 0.24));
+    out
+}
+
+fn stairs_tris(steps: usize) -> Vec<[TriVertex; 3]> {
+    let mut out = Vec::new();
+    let step_h = 1.0 / steps as f32;
+    let step_d = 1.0 / steps as f32;
+    for i in 0..steps {
+        let h = step_h * (i + 1) as f32;
+        let z = 0.5 - step_d * (i as f32 + 0.5);
+        push_box_offset(&mut out, Vec3::new(0.0, -0.5 + h * 0.5, z), Vec3::new(0.5, h * 0.5, step_d * 0.5));
+    }
+    out
+}
+
+fn tree_tris() -> Vec<[TriVertex; 3]> {
+    let mut out = Vec::new();
+    // Trunk
+    push_box_offset(&mut out, Vec3::new(0.0, -0.35, 0.0), Vec3::new(0.08, 0.16, 0.08));
+    // 3 stylized pine tiers
+    for (y_base, y_top, rad) in [(-0.22, 0.18, 0.44), (0.02, 0.36, 0.34), (0.22, 0.52, 0.22)] {
+        let seg = 8;
+        let tip = Vec3::new(0.0, y_top, 0.0);
+        for i in 0..seg {
+            let a0 = (i as f32 / seg as f32) * std::f32::consts::TAU;
+            let a1 = ((i + 1) as f32 / seg as f32) * std::f32::consts::TAU;
+            let p0 = Vec3::new(rad * a0.cos(), y_base, rad * a0.sin());
+            let p1 = Vec3::new(rad * a1.cos(), y_base, rad * a1.sin());
+            let n = p1.sub(p0).cross(tip.sub(p0)).normalized().scale(-1.0);
+            out.push([
+                TriVertex { pos: p0, normal: n, uv: [0.0, 0.0] },
+                TriVertex { pos: tip, normal: n, uv: [0.5, 1.0] },
+                TriVertex { pos: p1, normal: n, uv: [1.0, 0.0] },
+            ]);
+        }
+    }
+    out
+}
+
+fn rock_tris() -> Vec<[TriVertex; 3]> {
+    let base = sphere_tris(7, 5);
+    base.into_iter()
+        .map(|mut tri| {
+            for v in &mut tri {
+                let d = 0.85 + 0.28 * ((v.pos.x * 7.0).sin() * (v.pos.z * 5.0).cos());
+                v.pos = Vec3::new(v.pos.x * d * 1.1, v.pos.y * d * 0.78, v.pos.z * d);
+            }
+            let n = tri[1].pos.sub(tri[0].pos).cross(tri[2].pos.sub(tri[0].pos)).normalized();
+            for v in &mut tri {
+                v.normal = n;
+            }
+            tri
+        })
+        .collect()
 }
 
 fn cone_tris(seg: usize) -> Vec<[TriVertex; 3]> {
@@ -1316,7 +1585,7 @@ fn glyph_5x7(ch: char) -> [u8; 7] {
         'G' => [0b01110, 0b10001, 0b10000, 0b10111, 0b10001, 0b10001, 0b01110],
         'H' => [0b10001, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001],
         'I' => [0b01110, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110],
-        'J' => [0b00111, 0b00010, 0b00010, 0b00010, 0b00010, 0b10010, 0b01100],
+        'J' => [0b00111, 0b00010, 0b00010, 0b00010, 0b10010, 0b10010, 0b01100],
         'K' => [0b10001, 0b10010, 0b10100, 0b11000, 0b10100, 0b10010, 0b10001],
         'L' => [0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b11111],
         'M' => [0b10001, 0b11011, 0b10101, 0b10101, 0b10001, 0b10001, 0b10001],

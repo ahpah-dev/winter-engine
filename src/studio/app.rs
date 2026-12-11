@@ -1,16 +1,18 @@
-//! Minimalist Winter Studio workspace: airy Summer-style UI, live 2D/3D viewport with ray-picking,
-//! hierarchical scene tree, clean card inspector, and 1-click agent connector.
+//! Rebuilt professional minimalist Winter Studio workspace (pure-Rust egui).
 use crate::connect::{self, AgentKind};
+use crate::export;
 use crate::ipc::{self, ConsoleEntryDto, IpcRequest, IpcResponse, StudioIpcHandle};
 use crate::math::{Color, Vec3};
 use crate::memory;
 use crate::physics::WorldRuntime;
-use crate::render::{encode_base64, pick_node_at, render_project, EditorCamera, RenderOptions, RenderView};
+use crate::render::{encode_base64, pick_node_at, render_project, EditorCamera, GizmoMode, RenderOptions, RenderView};
 use crate::scene::{DimensionMode, LightKind, MaterialPattern, MeshShape, NodeKind, Project, SceneNode};
-use crate::script::compile_script;
+use crate::script::{compile_script, extract_exports};
+use crate::sfx::{self, SFX_PRESETS};
+use crate::studio::icons::{self, Icon};
 use crate::studio::theme;
 use crate::templates::{self, TEMPLATES};
-use eframe::egui::{self, Align2, ColorImage, CornerRadius, Key, RichText, Stroke, TextureHandle, TextureOptions};
+use eframe::egui::{self, pos2, vec2, ColorImage, CornerRadius, Key, RichText, Sense, Stroke, TextureHandle, TextureOptions};
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -19,6 +21,14 @@ enum RightTab {
     Inspector,
     Script,
     Memory,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BottomTab {
+    Console,
+    Prefabs,
+    Scenes,
+    AgentFeed,
 }
 
 const FEATURED_AGENTS: [AgentKind; 6] = [
@@ -33,26 +43,35 @@ const FEATURED_AGENTS: [AgentKind; 6] = [
 pub struct WinterStudio {
     project_dir: PathBuf,
     edited_project: Project,
+    undo_stack: Vec<Project>,
+    redo_stack: Vec<Project>,
     runtime: Option<WorldRuntime>,
     playing: bool,
     paused: bool,
     selected_id: Option<String>,
+    gizmo_mode: GizmoMode,
     search_query: String,
     right_tab: RightTab,
+    bottom_tab: BottomTab,
+    bottom_open: bool,
     active_script_key: String,
     memory_soul: String,
     memory_plan: String,
+    new_scene_name: String,
     editor_cam: EditorCamera,
     view_mode: RenderView,
     show_grid: bool,
     show_gizmos: bool,
-    show_console: bool,
     show_agents_modal: bool,
     show_all_agents: bool,
+    show_palette: bool,
+    palette_query: String,
     agents_status: String,
+    agent_feed: Vec<String>,
     toast: Option<(String, Instant)>,
     viewport_tex: Option<TextureHandle>,
     last_tris: usize,
+    last_fps: f32,
     last_frame_time: Instant,
     ipc_handle: Option<StudioIpcHandle>,
 }
@@ -86,28 +105,61 @@ impl WinterStudio {
         Self {
             project_dir,
             edited_project,
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
             runtime: None,
             playing: false,
             paused: false,
             selected_id,
+            gizmo_mode: GizmoMode::Move,
             search_query: String::new(),
             right_tab: RightTab::Inspector,
+            bottom_tab: BottomTab::Prefabs,
+            bottom_open: false,
             active_script_key,
             memory_soul: mem.game_soul,
             memory_plan: mem.build_plan,
+            new_scene_name: String::new(),
             editor_cam: EditorCamera::default(),
             view_mode: RenderView::Editor,
             show_grid: true,
             show_gizmos: true,
-            show_console: false,
             show_agents_modal: false,
             show_all_agents: false,
+            show_palette: false,
+            palette_query: String::new(),
             agents_status: String::new(),
+            agent_feed: Vec::new(),
             toast: None,
             viewport_tex: None,
             last_tris: 0,
+            last_fps: 60.0,
             last_frame_time: Instant::now(),
             ipc_handle,
+        }
+    }
+
+    fn push_undo(&mut self) {
+        if self.undo_stack.len() >= 40 {
+            self.undo_stack.remove(0);
+        }
+        self.undo_stack.push(self.edited_project.clone());
+        self.redo_stack.clear();
+    }
+
+    fn undo(&mut self) {
+        if let Some(prev) = self.undo_stack.pop() {
+            self.redo_stack.push(self.edited_project.clone());
+            self.edited_project = prev;
+            self.set_toast("Undo");
+        }
+    }
+
+    fn redo(&mut self) {
+        if let Some(next) = self.redo_stack.pop() {
+            self.undo_stack.push(self.edited_project.clone());
+            self.edited_project = next;
+            self.set_toast("Redo");
         }
     }
 
@@ -140,9 +192,119 @@ impl WinterStudio {
 
     fn save_disk(&mut self) {
         match self.edited_project.save_to_dir(&self.project_dir) {
-            Ok(()) => self.set_toast("Saved"),
+            Ok(()) => self.set_toast("Saved winter.toml"),
             Err(e) => self.set_toast(format!("Save error: {e}")),
         }
+    }
+
+    fn export_web(&mut self) {
+        let out = self.project_dir.join("dist").join("index.html");
+        match export::write_web_export(&self.edited_project, &out) {
+            Ok(()) => self.set_toast(format!("Exported {}", out.display())),
+            Err(e) => self.set_toast(format!("Export error: {e}")),
+        }
+    }
+
+    fn focus_selected(&mut self) {
+        if let Some(ref id) = self.selected_id {
+            let wp = self.current_project().world_position(id);
+            if self.current_project().mode == DimensionMode::Mode2D {
+                self.editor_cam.pan_2d = [wp.x, wp.y];
+            } else {
+                self.editor_cam.target = wp;
+                self.editor_cam.distance = 8.5;
+            }
+            self.set_toast("Focused camera");
+        }
+    }
+
+    fn spawn_prefab(&mut self, kind_name: &str) {
+        self.push_undo();
+        let mut node = match kind_name {
+            "terrain" => {
+                let mut n = SceneNode::new("AlpineTerrain", NodeKind::Mesh3D);
+                n.mesh = MeshShape::Terrain;
+                n.scale = Vec3::new(24.0, 1.0, 24.0);
+                n.color = Color::SNOW;
+                n.terrain_height = 2.4;
+                n.cast_shadow = false;
+                n.physics.enabled = true;
+                n.physics.is_static = true;
+                n
+            }
+            "tree" => {
+                let mut n = SceneNode::new("PineTree", NodeKind::Mesh3D);
+                n.mesh = MeshShape::Tree;
+                n.position = Vec3::new(0.0, 1.4, 0.0);
+                n.scale = Vec3::new(2.0, 2.8, 2.0);
+                n.color = Color::rgba(0.18, 0.46, 0.42, 1.0);
+                n
+            }
+            "ramp" => {
+                let mut n = SceneNode::new("IceRamp", NodeKind::Mesh3D);
+                n.mesh = MeshShape::Wedge;
+                n.position = Vec3::new(0.0, 0.5, 0.0);
+                n.scale = Vec3::new(2.2, 1.0, 2.8);
+                n.color = Color::ICE;
+                n.physics.enabled = true;
+                n.physics.is_static = true;
+                n
+            }
+            "arch" => {
+                let mut n = SceneNode::new("FrostArch", NodeKind::Mesh3D);
+                n.mesh = MeshShape::Arch;
+                n.position = Vec3::new(0.0, 1.6, 0.0);
+                n.scale = Vec3::new(3.6, 3.2, 1.4);
+                n.color = Color::rgba(0.55, 0.72, 0.88, 1.0);
+                n
+            }
+            "stairs" => {
+                let mut n = SceneNode::new("Stairs", NodeKind::Mesh3D);
+                n.mesh = MeshShape::Stairs;
+                n.position = Vec3::new(0.0, 0.8, 0.0);
+                n.scale = Vec3::new(2.4, 1.6, 2.8);
+                n.color = Color::rgba(0.45, 0.62, 0.80, 1.0);
+                n.physics.enabled = true;
+                n.physics.is_static = true;
+                n
+            }
+            "rock" => {
+                let mut n = SceneNode::new("Boulder", NodeKind::Mesh3D);
+                n.mesh = MeshShape::Rock;
+                n.position = Vec3::new(0.0, 0.6, 0.0);
+                n.scale = Vec3::new(1.8, 1.2, 1.8);
+                n.color = Color::rgba(0.42, 0.48, 0.58, 1.0);
+                n
+            }
+            "point_light" => {
+                let mut n = SceneNode::new("PointLight", NodeKind::Light3D);
+                n.light_kind = LightKind::Point;
+                n.position = Vec3::new(0.0, 2.6, 0.0);
+                n.color = Color::FROST;
+                n.light_intensity = 1.6;
+                n.light_range = 12.0;
+                n
+            }
+            "particles" => {
+                let mut n = SceneNode::new("FrostFX", NodeKind::Particles);
+                n.position = Vec3::new(0.0, 2.0, 0.0);
+                n.color = Color::FROST;
+                n
+            }
+            "rect2d" => SceneNode::new("Rect2D", NodeKind::Rect2D),
+            "circle2d" => SceneNode::new("Circle2D", NodeKind::Circle2D),
+            "text2d" => SceneNode::new("Label", NodeKind::Text2D),
+            _ => {
+                let mut n = SceneNode::new("Cube", NodeKind::Mesh3D);
+                n.position = Vec3::new(0.0, 0.5, 0.0);
+                n
+            }
+        };
+        node.id = self.edited_project.unique_id(&node.name);
+        let id = node.id.clone();
+        self.edited_project.nodes.push(node);
+        self.selected_id = Some(id);
+        self.set_toast(format!("Added {kind_name}"));
     }
 
     fn poll_ipc(&mut self) {
@@ -190,10 +352,12 @@ impl WinterStudio {
                 }
             }
             IpcRequest::SetProject { project, note } => {
+                self.push_undo();
                 self.edited_project = project;
                 if self.playing {
                     self.start_play();
                 }
+                self.agent_feed.push(note.clone());
                 self.set_toast(format!("Agent: {note}"));
                 IpcResponse {
                     ok: true,
@@ -209,6 +373,7 @@ impl WinterStudio {
             }
             IpcRequest::Play => {
                 self.start_play();
+                self.agent_feed.push("Play started".into());
                 IpcResponse {
                     ok: true,
                     message: "Playing".into(),
@@ -223,6 +388,7 @@ impl WinterStudio {
             }
             IpcRequest::Stop => {
                 self.stop_play();
+                self.agent_feed.push("Play stopped".into());
                 IpcResponse {
                     ok: true,
                     message: "Stopped".into(),
@@ -287,6 +453,7 @@ impl WinterStudio {
                         view,
                         editor_cam: self.editor_cam,
                         selected_id: self.selected_id.as_deref(),
+                        gizmo_mode: self.gizmo_mode,
                         show_grid: target != "game" && self.show_grid,
                         show_gizmos: target == "viewport",
                         hud_lines: &hud,
@@ -314,11 +481,66 @@ impl WinterStudio {
         }
     }
 
-    fn sync_play_input(&mut self, ctx: &egui::Context) {
-        if ctx.input(|i| i.key_pressed(Key::Escape)) {
-            self.stop_play();
+    fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+        if ctx.egui_wants_keyboard_input() {
             return;
         }
+        ctx.input(|i| {
+            if i.modifiers.command && i.key_pressed(Key::K) {
+                self.show_palette = !self.show_palette;
+                self.palette_query.clear();
+            }
+            if i.modifiers.command && i.key_pressed(Key::S) {
+                self.save_disk();
+            }
+            if i.key_pressed(Key::F5) {
+                if self.playing { self.stop_play(); } else { self.start_play(); }
+            }
+            if i.key_pressed(Key::Escape) {
+                if self.show_palette {
+                    self.show_palette = false;
+                } else if self.show_agents_modal {
+                    self.show_agents_modal = false;
+                } else if self.playing {
+                    self.stop_play();
+                }
+            }
+            if !self.playing {
+                if i.modifiers.command && i.key_pressed(Key::Z) {
+                    if i.modifiers.shift { self.redo(); } else { self.undo(); }
+                } else if i.modifiers.command && i.key_pressed(Key::Y) {
+                    self.redo();
+                } else if i.modifiers.command && i.key_pressed(Key::D) {
+                    if let Some(ref id) = self.selected_id.clone() {
+                        self.push_undo();
+                        if let Ok(copy) = self.edited_project.duplicate_node(id) {
+                            self.selected_id = Some(copy.id);
+                            self.set_toast("Duplicated node");
+                        }
+                    }
+                } else if i.key_pressed(Key::Delete) {
+                    if let Some(id) = self.selected_id.clone() {
+                        self.push_undo();
+                        self.edited_project.nodes.retain(|n| n.id != id);
+                        self.selected_id = self.edited_project.nodes.first().map(|n| n.id.clone());
+                        self.set_toast("Deleted node");
+                    }
+                } else if i.key_pressed(Key::Q) {
+                    self.gizmo_mode = GizmoMode::Select;
+                } else if i.key_pressed(Key::W) {
+                    self.gizmo_mode = GizmoMode::Move;
+                } else if i.key_pressed(Key::E) {
+                    self.gizmo_mode = GizmoMode::Rotate;
+                } else if i.key_pressed(Key::R) {
+                    self.gizmo_mode = GizmoMode::Scale;
+                } else if i.key_pressed(Key::F) {
+                    self.focus_selected();
+                }
+            }
+        });
+    }
+
+    fn sync_play_input(&mut self, ctx: &egui::Context) {
         let Some(ref mut rt) = self.runtime else { return };
         let key_map = [
             (Key::W, "w"),
@@ -348,10 +570,12 @@ impl eframe::App for WinterStudio {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.poll_ipc();
+        self.handle_shortcuts(&ctx);
 
         let now = Instant::now();
         let dt = now.duration_since(self.last_frame_time).as_secs_f32().clamp(0.001, 0.05);
         self.last_frame_time = now;
+        self.last_fps = self.last_fps * 0.9 + (1.0 / dt) * 0.1;
 
         if self.playing && !self.paused {
             self.sync_play_input(&ctx);
@@ -363,34 +587,33 @@ impl eframe::App for WinterStudio {
             ctx.request_repaint_after(std::time::Duration::from_millis(120));
         }
 
-        // 1. Clean 46px Top Header
+        // 1. Minimalist 46px Studio Header
         egui::Panel::top("top_bar")
             .exact_size(46.0)
             .frame(egui::Frame::NONE.fill(theme::BG1).inner_margin(egui::Margin::symmetric(14, 7)).stroke(Stroke::new(1.0, theme::BORDER)))
             .show(ui, |ui| {
                 ui.horizontal_centered(|ui| {
-                    // Left: Brand + Project + Dimension pill + Template menu
-                    ui.label(RichText::new("❄ Winter").strong().size(15.0).color(theme::FROST));
+                    // Brand emblem + title
+                    let (brect, _) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::hover());
+                    icons::paint(ui.painter(), brect.center(), 15.0, Icon::Brand, theme::FROST);
+                    ui.label(RichText::new("Winter").strong().size(14.5).color(theme::TEXT));
                     ui.label(RichText::new("/").color(theme::MUTED2));
-                    ui.label(RichText::new(&self.edited_project.name).color(theme::TEXT).size(13.0));
+                    ui.label(RichText::new(&self.edited_project.name).color(theme::MUTED).size(12.5));
 
-                    let mode_pill = egui::Button::new(
-                        RichText::new(self.edited_project.mode.label()).color(theme::ICE).size(11.0),
-                    )
-                    .fill(theme::ICE_FILL)
-                    .stroke(Stroke::new(1.0, theme::BORDER_HI))
-                    .corner_radius(CornerRadius::same(10));
-                    if ui.add(mode_pill).on_hover_text("Switch 3D / 2D / Hybrid mode").clicked() && !self.playing {
-                        self.edited_project.mode = match self.edited_project.mode {
-                            DimensionMode::Mode3D => DimensionMode::Mode2D,
-                            DimensionMode::Mode2D => DimensionMode::Hybrid,
-                            DimensionMode::Hybrid => DimensionMode::Mode3D,
-                        };
-                    }
+                    // Dimension toggle
+                    theme::seg_group(ui, |ui| {
+                        for (m, lbl) in [(DimensionMode::Mode3D, "3D"), (DimensionMode::Mode2D, "2D"), (DimensionMode::Hybrid, "2D+3D")] {
+                            if theme::seg_tab(ui, lbl, self.edited_project.mode == m) && !self.playing {
+                                self.push_undo();
+                                self.edited_project.mode = m;
+                            }
+                        }
+                    });
 
-                    ui.menu_button(RichText::new("Templates ▾").color(theme::MUTED).size(12.0), |ui| {
+                    ui.menu_button(RichText::new("Templates").color(theme::MUTED).size(12.0), |ui| {
                         for tpl in TEMPLATES {
                             if ui.button(format!("{}  ({})", tpl.title, tpl.mode.label())).clicked() {
+                                self.push_undo();
                                 let (p, soul) = templates::build_template(tpl.id, Some(&self.edited_project.name));
                                 self.edited_project = p;
                                 self.stop_play();
@@ -405,64 +628,80 @@ impl eframe::App for WinterStudio {
                         }
                     });
 
-                    ui.add_space(16.0);
+                    ui.add_space(10.0);
 
-                    // Center: Compact transport & camera switch
-                    if !self.playing {
-                        let play_btn = egui::Button::new(RichText::new("▶ Play").strong().color(theme::BG0))
-                            .fill(theme::FROST)
-                            .corner_radius(CornerRadius::same(14));
-                        if ui.add(play_btn).clicked() {
-                            self.start_play();
-                        }
-                    } else {
-                        let pause_lbl = if self.paused { "▶ Resume" } else { "⏸ Pause" };
-                        if ui.button(RichText::new(pause_lbl).color(theme::WARN)).clicked() {
-                            self.paused = !self.paused;
-                        }
-                        if ui.button(RichText::new("⏹ Stop").color(theme::DANGER)).clicked() {
-                            self.stop_play();
-                        }
-                        if self.paused && ui.button("⏭ Step").clicked() {
-                            if let Some(ref mut rt) = self.runtime {
-                                rt.step(1.0 / 60.0);
+                    // Transport + View Mode + Undo/Redo
+                    theme::seg_group(ui, |ui| {
+                        if !self.playing {
+                            if theme::icon_btn(ui, Icon::Play, false, Some(theme::OK_GREEN), "Play (F5)").clicked() {
+                                self.start_play();
                             }
+                        } else {
+                            if theme::icon_btn(ui, if self.paused { Icon::Play } else { Icon::Pause }, self.paused, Some(theme::WARN), "Pause / Resume").clicked() {
+                                self.paused = !self.paused;
+                            }
+                            if theme::icon_btn(ui, Icon::Stop, false, Some(theme::DANGER), "Stop (Esc)").clicked() {
+                                self.stop_play();
+                            }
+                            if self.paused && theme::icon_btn(ui, Icon::Step, false, None, "Step 1 Frame").clicked() {
+                                if let Some(ref mut rt) = self.runtime {
+                                    rt.step(1.0 / 60.0);
+                                }
+                            }
+                        }
+                    });
+
+                    theme::seg_group(ui, |ui| {
+                        if theme::seg_tab(ui, "Editor", self.view_mode == RenderView::Editor) {
+                            self.view_mode = RenderView::Editor;
+                        }
+                        if theme::seg_tab(ui, "Game", self.view_mode == RenderView::GameCamera) {
+                            self.view_mode = RenderView::GameCamera;
+                        }
+                    });
+
+                    if !self.playing {
+                        if theme::icon_btn(ui, Icon::Undo, false, if self.undo_stack.is_empty() { Some(theme::MUTED2) } else { None }, "Undo (Ctrl+Z)").clicked() {
+                            self.undo();
+                        }
+                        if theme::icon_btn(ui, Icon::Redo, false, if self.redo_stack.is_empty() { Some(theme::MUTED2) } else { None }, "Redo (Ctrl+Y)").clicked() {
+                            self.redo();
                         }
                     }
 
-                    ui.add_space(6.0);
-                    ui.selectable_value(&mut self.view_mode, RenderView::Editor, "Editor");
-                    ui.selectable_value(&mut self.view_mode, RenderView::GameCamera, "Game");
-
-                    // Right: Agents connector + Shot + Save
+                    // Right CTA group: Export Web, Agents, Save, Command Palette
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if theme::primary_btn(ui, "Export Web").on_hover_text("Export standalone playable HTML5 game to dist/index.html").clicked() {
+                            self.export_web();
+                        }
+
                         let connected_n = AgentKind::ALL.iter().filter(|&&k| connect::is_connected(k)).count();
-                        let dot_col = if connected_n > 0 { theme::OK_GREEN } else { theme::MUTED };
-                        let agent_btn = egui::Button::new(
-                            RichText::new(format!("● Agents ({connected_n})")).color(if connected_n > 0 { theme::TEXT } else { dot_col }),
-                        )
-                        .fill(if connected_n > 0 { theme::OK_FILL } else { theme::BG2 })
-                        .stroke(Stroke::new(1.0, if connected_n > 0 { theme::OK_GREEN } else { theme::BORDER_HI }))
-                        .corner_radius(CornerRadius::same(14));
-                        if ui.add(agent_btn).clicked() {
+                        let a_fill = if connected_n > 0 { theme::OK_FILL } else { theme::BG2 };
+                        let a_txt = if connected_n > 0 { theme::OK_GREEN } else { theme::MUTED };
+                        let agent_btn = egui::Button::new(RichText::new(format!("Agents ({connected_n})")).size(12.0).color(a_txt))
+                            .fill(a_fill)
+                            .stroke(Stroke::NONE)
+                            .corner_radius(6.0);
+                        if ui.add(agent_btn).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                             self.show_agents_modal = !self.show_agents_modal;
                         }
 
-                        if ui.button("Save").clicked() {
+                        if theme::icon_btn(ui, Icon::Save, false, None, "Save (Ctrl+S)").clicked() {
                             self.save_disk();
                         }
-                        if ui.button("Shot").on_hover_text("Capture viewport PNG").clicked() {
+                        if theme::icon_btn(ui, Icon::Shot, false, None, "Capture PNG Screenshot").clicked() {
                             let hud: Vec<String> = self.runtime.as_ref().map(|r| r.hud_lines.clone()).unwrap_or_default();
                             let parts = self.runtime.as_ref().map(|r| r.particles.as_slice()).unwrap_or(&[]);
                             let t = self.runtime.as_ref().map(|r| r.time).unwrap_or(0.0);
                             let fb = render_project(
                                 self.current_project(),
                                 &RenderOptions {
-                                    width: 960,
-                                    height: 540,
+                                    width: 1024,
+                                    height: 576,
                                     view: self.view_mode,
                                     editor_cam: self.editor_cam,
                                     selected_id: self.selected_id.as_deref(),
+                                    gizmo_mode: self.gizmo_mode,
                                     show_grid: self.show_grid,
                                     show_gizmos: !self.playing && self.show_gizmos,
                                     hud_lines: &hud,
@@ -475,80 +714,92 @@ impl eframe::App for WinterStudio {
                                 self.set_toast(format!("Saved {}", out.display()));
                             }
                         }
+                        if theme::icon_btn(ui, Icon::Search, self.show_palette, None, "Command Palette (Ctrl+K)").clicked() {
+                            self.show_palette = !self.show_palette;
+                        }
 
                         if let Some((ref msg, when)) = self.toast {
                             if when.elapsed().as_secs_f32() < 3.0 {
-                                ui.label(RichText::new(msg).color(theme::FROST).size(12.0));
+                                ui.label(RichText::new(msg).color(theme::FROST).size(11.5));
                             }
                         }
                     });
                 });
             });
 
-        // 2. Clean Collapsible Console Bar
-        let console_h = if self.show_console { 150.0 } else { 26.0 };
-        egui::Panel::bottom("console_bar")
-            .exact_size(console_h)
-            .frame(egui::Frame::NONE.fill(theme::BG1).inner_margin(egui::Margin::symmetric(14, 4)).stroke(Stroke::new(1.0, theme::BORDER)))
+        // 2. Clean Tabbed Bottom Drawer
+        let bottom_h = if self.bottom_open { 166.0 } else { 30.0 };
+        egui::Panel::bottom("bottom_drawer")
+            .exact_size(bottom_h)
+            .frame(egui::Frame::NONE.fill(theme::BG1).inner_margin(egui::Margin::symmetric(12, 5)).stroke(Stroke::new(1.0, theme::BORDER)))
             .show(ui, |ui| {
                 let err_count = self.runtime.as_ref().map(|r| r.errors.len()).unwrap_or(0);
-                let log_count = self.runtime.as_ref().map(|r| r.console.len()).unwrap_or(0);
                 ui.horizontal(|ui| {
-                    let toggle_lbl = if self.show_console { "▾ Console" } else { "▸ Console" };
-                    if ui.selectable_label(self.show_console, RichText::new(format!("{toggle_lbl} ({log_count})")).size(11.5)).clicked() {
-                        self.show_console = !self.show_console;
+                    for (tab, lbl) in [
+                        (BottomTab::Prefabs, "Prefabs & Audio"),
+                        (BottomTab::Console, "Console"),
+                        (BottomTab::Scenes, "Scenes"),
+                        (BottomTab::AgentFeed, "Agent Feed"),
+                    ] {
+                        let active = self.bottom_open && self.bottom_tab == tab;
+                        if theme::seg_tab(ui, lbl, active) {
+                            if active {
+                                self.bottom_open = false;
+                            } else {
+                                self.bottom_tab = tab;
+                                self.bottom_open = true;
+                            }
+                        }
                     }
                     if err_count > 0 {
-                        ui.label(RichText::new(format!("● {err_count} errors")).color(theme::DANGER).size(11.5));
-                    } else {
-                        ui.label(RichText::new("● Ready").color(theme::OK_GREEN).size(11.5));
+                        ui.label(RichText::new(format!("{err_count} err")).color(theme::DANGER).size(11.0));
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if let Some(ref h) = self.ipc_handle {
-                            ui.label(RichText::new(format!("MCP IPC :{}", h.port)).color(theme::MUTED2).size(11.0));
+                            ui.label(RichText::new(format!("MCP :{}", h.port)).monospace().color(theme::MUTED2).size(10.5));
                         }
-                        if self.show_console && ui.small_button("Clear").clicked() {
-                            if let Some(ref mut rt) = self.runtime {
-                                rt.console.clear();
-                                rt.errors.clear();
-                            }
-                        }
+                        ui.label(RichText::new(format!("Scene: {}", self.edited_project.active_scene)).color(theme::MUTED).size(11.0));
                     });
                 });
-                if self.show_console {
+
+                if self.bottom_open {
                     ui.separator();
-                    egui::ScrollArea::vertical().stick_to_bottom(true).show(ui, |ui| {
-                        if let Some(ref rt) = self.runtime {
-                            for entry in &rt.console {
-                                let c = if entry.level == "error" { theme::DANGER } else { theme::MUTED };
-                                ui.label(RichText::new(format!("[{:.2}s] {}", entry.time, entry.message)).color(c).monospace().size(11.5));
-                            }
-                        } else {
-                            ui.label(RichText::new("Press ▶ Play to inspect live WinterScript logs.").color(theme::MUTED2).size(11.5));
-                        }
-                    });
+                    match self.bottom_tab {
+                        BottomTab::Prefabs => self.ui_prefabs_and_audio(ui),
+                        BottomTab::Console => self.ui_console(ui),
+                        BottomTab::Scenes => self.ui_scenes(ui),
+                        BottomTab::AgentFeed => self.ui_agent_feed(ui),
+                    }
                 }
             });
 
-        // 3. Clean Left Hierarchical Scene Tree
+        // 3. Zero-Jump Left Hierarchical Scene Outliner
         egui::Panel::left("scene_tree")
-            .default_size(220.0)
-            .min_size(180.0)
+            .default_size(228.0)
+            .min_size(190.0)
             .frame(egui::Frame::NONE.fill(theme::BG1).inner_margin(10.0).stroke(Stroke::new(1.0, theme::BORDER)))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("SCENE").strong().size(11.0).color(theme::MUTED));
+                    ui.label(RichText::new("SCENE").strong().size(10.5).color(theme::MUTED2));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if !self.playing {
-                            ui.menu_button("+ Node", |ui| {
-                                for kind in NodeKind::ALL {
-                                    if ui.button(format!("[{}] {:?}", kind.short_tag(), kind)).clicked() {
-                                        let base = format!("{:?}", kind);
-                                        let id = self.edited_project.unique_id(&base);
-                                        let mut node = SceneNode::new(id.clone(), kind);
-                                        node.id = id.clone();
-                                        self.edited_project.nodes.push(node);
-                                        self.selected_id = Some(id);
+                            ui.menu_button(RichText::new("+ Add").size(11.5).color(theme::FROST), |ui| {
+                                for (lbl, key) in [
+                                    ("Cube (Mesh3D)", "cube"),
+                                    ("Alpine Terrain", "terrain"),
+                                    ("Pine Tree", "tree"),
+                                    ("Ice Ramp", "ramp"),
+                                    ("Frost Arch", "arch"),
+                                    ("Stairs", "stairs"),
+                                    ("Boulder", "rock"),
+                                    ("Point Light", "point_light"),
+                                    ("Particle Emitter", "particles"),
+                                    ("Rect 2D", "rect2d"),
+                                    ("Circle 2D", "circle2d"),
+                                    ("Text 2D", "text2d"),
+                                ] {
+                                    if ui.button(lbl).clicked() {
+                                        self.spawn_prefab(key);
                                         ui.close();
                                     }
                                 }
@@ -557,7 +808,7 @@ impl eframe::App for WinterStudio {
                     });
                 });
                 ui.add_space(4.0);
-                ui.add(egui::TextEdit::singleline(&mut self.search_query).hint_text("Search nodes...").desired_width(f32::INFINITY));
+                ui.add(egui::TextEdit::singleline(&mut self.search_query).hint_text("Filter...").desired_width(f32::INFINITY));
                 ui.add_space(6.0);
 
                 let q = self.search_query.to_ascii_lowercase();
@@ -566,47 +817,81 @@ impl eframe::App for WinterStudio {
                 let mut toggle_vis: Option<String> = None;
 
                 egui::ScrollArea::vertical().show(ui, |ui| {
-                    for (id, name, tag, vis, depth) in ordered {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    for (id, name, kind, vis, depth) in ordered {
                         let is_sel = self.selected_id.as_deref() == Some(id.as_str());
-                        let row_resp = ui.horizontal(|ui| {
-                            if depth > 0 {
-                                ui.add_space(depth as f32 * 12.0);
-                                ui.label(RichText::new("└").color(theme::MUTED2).size(11.0));
+                        let row_w = ui.available_width();
+                        let (row_rect, row_resp) = ui.allocate_exact_size(vec2(row_w, 24.0), Sense::click());
+                        let hovered = row_resp.hovered() || ui.rect_contains_pointer(row_rect);
+
+                        if is_sel {
+                            ui.painter().rect_filled(row_rect, 5.0, theme::ICE_FILL);
+                        } else if hovered {
+                            ui.painter().rect_filled(row_rect, 5.0, theme::BG2);
+                        }
+
+                        let indent = 8.0 + depth as f32 * 13.0;
+                        let icon_pos = pos2(row_rect.left() + indent + 6.0, row_rect.center().y);
+                        let ic_col = if is_sel { theme::FROST } else if !vis { theme::MUTED2 } else { theme::MUTED };
+                        icons::paint(ui.painter(), icon_pos, 12.0, icon_for_kind(kind), ic_col);
+
+                        let txt_col = if !vis {
+                            theme::MUTED2
+                        } else if is_sel {
+                            theme::TEXT
+                        } else {
+                            egui::Color32::from_rgb(208, 218, 232)
+                        };
+                        ui.painter().text(
+                            pos2(row_rect.left() + indent + 18.0, row_rect.center().y),
+                            egui::Align2::LEFT_CENTER,
+                            &name,
+                            egui::FontId::proportional(12.0),
+                            txt_col,
+                        );
+
+                        if row_resp.clicked() {
+                            self.selected_id = Some(id.clone());
+                        }
+
+                        // Fixed-height inline hover actions (zero layout jumping!)
+                        if !self.playing && (hovered || is_sel) {
+                            let del_r = egui::Rect::from_center_size(pos2(row_rect.right() - 12.0, row_rect.center().y), vec2(18.0, 18.0));
+                            let eye_r = egui::Rect::from_center_size(pos2(row_rect.right() - 32.0, row_rect.center().y), vec2(18.0, 18.0));
+                            let eye_resp = ui.interact(eye_r, ui.scope_id().with(("eye", &id)), Sense::click());
+                            let del_resp = ui.interact(del_r, ui.scope_id().with(("del", &id)), Sense::click());
+                            icons::paint(
+                                ui.painter(),
+                                eye_r.center(),
+                                11.5,
+                                if vis { Icon::Eye } else { Icon::EyeOff },
+                                if eye_resp.hovered() { theme::TEXT } else { theme::MUTED2 },
+                            );
+                            icons::paint(
+                                ui.painter(),
+                                del_r.center(),
+                                11.5,
+                                Icon::Trash,
+                                if del_resp.hovered() { theme::DANGER } else { theme::MUTED2 },
+                            );
+                            if eye_resp.clicked() {
+                                toggle_vis = Some(id.clone());
                             }
-                            let tag_col = if is_sel { theme::FROST } else { theme::MUTED2 };
-                            ui.label(RichText::new(tag).monospace().size(9.5).color(tag_col));
-                            let lbl_col = if !vis {
-                                theme::MUTED2
-                            } else if is_sel {
-                                theme::FROST
-                            } else {
-                                theme::TEXT
-                            };
-                            if ui.selectable_label(is_sel, RichText::new(&name).color(lbl_col).size(12.5)).clicked() {
-                                self.selected_id = Some(id.clone());
+                            if del_resp.clicked() {
+                                remove_id = Some(id.clone());
                             }
-                        });
-                        if !self.playing && (row_resp.response.hovered() || is_sel) {
-                            ui.horizontal(|ui| {
-                                ui.add_space(18.0 + depth as f32 * 12.0);
-                                let vis_txt = if vis { "Hide" } else { "Show" };
-                                if ui.small_button(RichText::new(vis_txt).size(10.0).color(theme::MUTED)).clicked() {
-                                    toggle_vis = Some(id.clone());
-                                }
-                                if ui.small_button(RichText::new("Delete").size(10.0).color(theme::DANGER)).clicked() {
-                                    remove_id = Some(id.clone());
-                                }
-                            });
                         }
                     }
                 });
 
                 if let Some(id) = toggle_vis {
+                    self.push_undo();
                     if let Some(n) = self.edited_project.find_node_mut(&id) {
                         n.visible = !n.visible;
                     }
                 }
                 if let Some(id) = remove_id {
+                    self.push_undo();
                     self.edited_project.nodes.retain(|n| n.id != id);
                     if self.selected_id.as_deref() == Some(id.as_str()) {
                         self.selected_id = self.edited_project.nodes.first().map(|n| n.id.clone());
@@ -614,18 +899,24 @@ impl eframe::App for WinterStudio {
                 }
             });
 
-        // 4. Clean Right Inspector / Script / Memory
+        // 4. Clean Flat Right Inspector
         egui::Panel::right("right_panel")
-            .default_size(305.0)
-            .min_size(255.0)
+            .default_size(304.0)
+            .min_size(260.0)
             .frame(egui::Frame::NONE.fill(theme::BG1).inner_margin(12.0).stroke(Stroke::new(1.0, theme::BORDER)))
             .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.selectable_value(&mut self.right_tab, RightTab::Inspector, "Inspector");
-                    ui.selectable_value(&mut self.right_tab, RightTab::Script, "Script");
-                    ui.selectable_value(&mut self.right_tab, RightTab::Memory, ".winter");
+                theme::seg_group(ui, |ui| {
+                    if theme::seg_tab(ui, "Inspector", self.right_tab == RightTab::Inspector) {
+                        self.right_tab = RightTab::Inspector;
+                    }
+                    if theme::seg_tab(ui, "Script", self.right_tab == RightTab::Script) {
+                        self.right_tab = RightTab::Script;
+                    }
+                    if theme::seg_tab(ui, "Memory", self.right_tab == RightTab::Memory) {
+                        self.right_tab = RightTab::Memory;
+                    }
                 });
-                ui.separator();
+                ui.add_space(6.0);
 
                 match self.right_tab {
                     RightTab::Inspector => self.ui_inspector(ui),
@@ -634,14 +925,14 @@ impl eframe::App for WinterStudio {
                 }
             });
 
-        // 5. Center Interactive Viewport + Floating Glass Overlays
+        // 5. Center Interactive Viewport with Rect-Anchored Floating Toolbars
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(theme::BG_STAGE).inner_margin(0.0))
             .show(ui, |ui| {
-                let rect = ui.available_rect_before_wrap();
-                let avail = rect.size();
-                let rw = (avail.x.clamp(320.0, 1120.0) * 0.85) as u32;
-                let rh = (avail.y.clamp(220.0, 720.0) * 0.85) as u32;
+                let vp_rect = ui.available_rect_before_wrap();
+                let avail = vp_rect.size();
+                let rw = (avail.x.clamp(320.0, 1180.0) * 0.85) as u32;
+                let rh = (avail.y.clamp(220.0, 740.0) * 0.85) as u32;
 
                 let hud: Vec<String> = self.runtime.as_ref().map(|r| r.hud_lines.clone()).unwrap_or_default();
                 let parts = self.runtime.as_ref().map(|r| r.particles.as_slice()).unwrap_or(&[]);
@@ -652,6 +943,7 @@ impl eframe::App for WinterStudio {
                     view: self.view_mode,
                     editor_cam: self.editor_cam,
                     selected_id: self.selected_id.as_deref(),
+                    gizmo_mode: self.gizmo_mode,
                     show_grid: self.show_grid,
                     show_gizmos: !self.playing && self.show_gizmos,
                     hud_lines: &hud,
@@ -667,26 +959,52 @@ impl eframe::App for WinterStudio {
                 });
                 tex.set(img, TextureOptions::LINEAR);
 
-                let resp = ui.add(
-                    egui::Image::new((tex.id(), avail)).sense(egui::Sense::click_and_drag()),
-                );
+                let resp = ui.add(egui::Image::new((tex.id(), avail)).sense(egui::Sense::click_and_drag()));
 
-                // Click-to-select node in viewport
                 if resp.clicked() && !self.playing {
                     if let Some(pos) = resp.interact_pointer_pos() {
-                        let px = ((pos.x - rect.min.x) / avail.x.max(1.0)) * rw as f32;
-                        let py = ((pos.y - rect.min.y) / avail.y.max(1.0)) * rh as f32;
+                        let px = ((pos.x - vp_rect.min.x) / avail.x.max(1.0)) * rw as f32;
+                        let py = ((pos.y - vp_rect.min.y) / avail.y.max(1.0)) * rh as f32;
                         if let Some(hit_id) = pick_node_at(self.current_project(), &opts, px, py) {
                             self.selected_id = Some(hit_id);
                         }
                     }
                 }
 
-                // Orbit / Pan / Zoom in Editor mode
+                // Viewport Transform (Shift+Drag) or Orbit/Pan/Zoom
                 if self.view_mode == RenderView::Editor {
+                    let shift = ctx.input(|i| i.modifiers.shift);
                     if resp.dragged_by(egui::PointerButton::Primary) {
                         let d = resp.drag_delta();
-                        if self.current_project().mode == DimensionMode::Mode2D {
+                        if shift && !self.playing && self.gizmo_mode != GizmoMode::Select {
+                            if let Some(sel_id) = self.selected_id.clone() {
+                                let is_2d = self.edited_project.mode == DimensionMode::Mode2D;
+                                let yaw = self.editor_cam.yaw_deg.to_radians();
+                                if let Some(n) = self.edited_project.find_node_mut(&sel_id) {
+                                    match self.gizmo_mode {
+                                        GizmoMode::Move => {
+                                            if is_2d || n.kind.is_2d() {
+                                                n.position.x += d.x / self.editor_cam.zoom_2d;
+                                                n.position.y += d.y / self.editor_cam.zoom_2d;
+                                            } else {
+                                                let right = Vec3::new(yaw.cos(), 0.0, -yaw.sin());
+                                                n.position = n.position.add(right.scale(d.x * 0.025));
+                                                n.position.y -= d.y * 0.025;
+                                            }
+                                        }
+                                        GizmoMode::Rotate => {
+                                            n.rotation.y += d.x * 0.6;
+                                            n.rotation.x += d.y * 0.6;
+                                        }
+                                        GizmoMode::Scale => {
+                                            let f = (1.0 + (d.x - d.y) * 0.005).clamp(0.2, 5.0);
+                                            n.scale = n.scale.scale(f);
+                                        }
+                                        GizmoMode::Select => {}
+                                    }
+                                }
+                            }
+                        } else if self.current_project().mode == DimensionMode::Mode2D {
                             self.editor_cam.pan_2d[0] -= d.x / self.editor_cam.zoom_2d;
                             self.editor_cam.pan_2d[1] -= d.y / self.editor_cam.zoom_2d;
                         } else {
@@ -718,45 +1036,82 @@ impl eframe::App for WinterStudio {
                     }
                 }
 
-                // Floating Top-Right Viewport Controls Pill
-                egui::Area::new(ui.scope_id().with("vp_top_controls"))
-                    .anchor(Align2::RIGHT_TOP, egui::vec2(-325.0, 56.0))
+                // Rect-Anchored Floating Toolbars (exact viewport bounds, never misaligned!)
+                if !self.playing {
+                    egui::Area::new(ui.scope_id().with("vp_tools_tl"))
+                        .fixed_pos(vp_rect.left_top() + vec2(12.0, 12.0))
+                        .show(&ctx, |ui| {
+                            egui::Frame::new()
+                                .fill(theme::glass())
+                                .corner_radius(CornerRadius::same(8))
+                                .inner_margin(egui::Margin::same(3))
+                                .stroke(Stroke::new(1.0, theme::BORDER_HI))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 2.0;
+                                        if theme::icon_btn(ui, Icon::Select, self.gizmo_mode == GizmoMode::Select, None, "Orbit / Select (Q)").clicked() {
+                                            self.gizmo_mode = GizmoMode::Select;
+                                        }
+                                        if theme::icon_btn(ui, Icon::Move, self.gizmo_mode == GizmoMode::Move, None, "Move (W · Shift+Drag)").clicked() {
+                                            self.gizmo_mode = GizmoMode::Move;
+                                        }
+                                        if theme::icon_btn(ui, Icon::Rotate, self.gizmo_mode == GizmoMode::Rotate, None, "Rotate (E · Shift+Drag)").clicked() {
+                                            self.gizmo_mode = GizmoMode::Rotate;
+                                        }
+                                        if theme::icon_btn(ui, Icon::Scale, self.gizmo_mode == GizmoMode::Scale, None, "Scale (R · Shift+Drag)").clicked() {
+                                            self.gizmo_mode = GizmoMode::Scale;
+                                        }
+                                    });
+                                });
+                        });
+                }
+
+                egui::Area::new(ui.scope_id().with("vp_opts_tr"))
+                    .fixed_pos(pos2((vp_rect.right() - 252.0).max(vp_rect.left() + 140.0), vp_rect.top() + 12.0))
                     .show(&ctx, |ui| {
-                        egui::Frame::NONE
+                        egui::Frame::new()
                             .fill(theme::glass())
-                            .corner_radius(CornerRadius::same(16))
-                            .inner_margin(egui::Margin::symmetric(10, 4))
+                            .corner_radius(CornerRadius::same(8))
+                            .inner_margin(egui::Margin::symmetric(6, 3))
                             .stroke(Stroke::new(1.0, theme::BORDER_HI))
                             .show(ui, |ui| {
                                 ui.horizontal(|ui| {
-                                    ui.toggle_value(&mut self.show_grid, "Grid");
-                                    ui.toggle_value(&mut self.show_gizmos, "Gizmo");
-                                    if !self.playing {
-                                        ui.toggle_value(&mut self.edited_project.world.shadows_enabled, "Shadows");
-                                        ui.toggle_value(&mut self.edited_project.world.bloom_enabled, "Bloom");
+                                    ui.spacing_mut().item_spacing.x = 3.0;
+                                    if theme::seg_tab(ui, "Grid", self.show_grid) {
+                                        self.show_grid = !self.show_grid;
                                     }
-                                    if ui.small_button("Reset Cam").clicked() {
+                                    if !self.playing {
+                                        if theme::seg_tab(ui, "Shadows", self.edited_project.world.shadows_enabled) {
+                                            self.edited_project.world.shadows_enabled = !self.edited_project.world.shadows_enabled;
+                                        }
+                                        if theme::seg_tab(ui, "Bloom", self.edited_project.world.bloom_enabled) {
+                                            self.edited_project.world.bloom_enabled = !self.edited_project.world.bloom_enabled;
+                                        }
+                                        if theme::seg_tab(ui, "ACES", self.edited_project.world.aces_tonemap) {
+                                            self.edited_project.world.aces_tonemap = !self.edited_project.world.aces_tonemap;
+                                        }
+                                    }
+                                    if theme::seg_tab(ui, "Reset", false) {
                                         self.editor_cam = EditorCamera::default();
                                     }
                                 });
                             });
                     });
 
-                // Floating Bottom-Left Viewport Telemetry / Controls Hint
-                egui::Area::new(ui.scope_id().with("vp_bottom_info"))
-                    .anchor(Align2::LEFT_BOTTOM, egui::vec2(236.0, -38.0))
+                egui::Area::new(ui.scope_id().with("vp_info_bl"))
+                    .fixed_pos(pos2(vp_rect.left() + 12.0, (vp_rect.bottom() - 32.0).max(vp_rect.top() + 50.0)))
                     .show(&ctx, |ui| {
-                        egui::Frame::NONE
+                        egui::Frame::new()
                             .fill(theme::glass())
-                            .corner_radius(CornerRadius::same(14))
-                            .inner_margin(egui::Margin::symmetric(10, 4))
+                            .corner_radius(CornerRadius::same(8))
+                            .inner_margin(egui::Margin::symmetric(9, 4))
                             .stroke(Stroke::new(1.0, theme::BORDER))
                             .show(ui, |ui| {
                                 let msg = if self.playing {
-                                    "WASD / Arrows Move  ·  Space Action  ·  Esc Stop".to_string()
+                                    format!("{:.0} FPS  ·  WASD Move  ·  Space Action  ·  Esc Stop", self.last_fps)
                                 } else {
                                     format!(
-                                        "{}  ·  {} nodes  ·  {} tris  ·  Click to select, Drag to orbit",
+                                        "{}  ·  {} nodes  ·  {} tris  ·  Shift+Drag transforms  ·  Ctrl+K commands",
                                         self.current_project().mode.label(),
                                         self.current_project().nodes.len(),
                                         self.last_tris
@@ -767,14 +1122,30 @@ impl eframe::App for WinterStudio {
                     });
             });
 
-        // 6. Streamlined 1-Click Agent Connector Modal
         if self.show_agents_modal {
             self.ui_agents_modal(&ctx);
+        }
+        if self.show_palette {
+            self.ui_command_palette(&ctx);
         }
     }
 }
 
-fn build_tree_order(proj: &Project, query: &str) -> Vec<(String, String, &'static str, bool, usize)> {
+fn icon_for_kind(k: NodeKind) -> Icon {
+    match k {
+        NodeKind::Mesh3D => Icon::Mesh3D,
+        NodeKind::Light3D => Icon::Light,
+        NodeKind::Camera3D | NodeKind::Camera2D => Icon::Camera,
+        NodeKind::Rect2D | NodeKind::Sprite2D => Icon::Rect2D,
+        NodeKind::Circle2D => Icon::Circle2D,
+        NodeKind::Text2D => Icon::Text,
+        NodeKind::Particles => Icon::Particles,
+        NodeKind::AudioSource => Icon::Audio,
+        NodeKind::Node3D | NodeKind::Node2D => Icon::Node,
+    }
+}
+
+fn build_tree_order(proj: &Project, query: &str) -> Vec<(String, String, NodeKind, bool, usize)> {
     let mut out = Vec::new();
     let mut visited = std::collections::HashSet::new();
 
@@ -784,7 +1155,7 @@ fn build_tree_order(proj: &Project, query: &str) -> Vec<(String, String, &'stati
         depth: usize,
         query: &str,
         visited: &mut std::collections::HashSet<String>,
-        out: &mut Vec<(String, String, &'static str, bool, usize)>,
+        out: &mut Vec<(String, String, NodeKind, bool, usize)>,
     ) {
         for n in &proj.nodes {
             let matches_parent = match parent_id {
@@ -795,17 +1166,16 @@ fn build_tree_order(proj: &Project, query: &str) -> Vec<(String, String, &'stati
                 continue;
             }
             if query.is_empty() || n.name.to_ascii_lowercase().contains(query) || n.id.contains(query) {
-                out.push((n.id.clone(), n.name.clone(), n.kind.short_tag(), n.visible, depth));
+                out.push((n.id.clone(), n.name.clone(), n.kind, n.visible, depth));
             }
             push_subtree(proj, Some(&n.id), depth + 1, query, visited, out);
         }
     }
 
     push_subtree(proj, None, 0, query, &mut visited, &mut out);
-    // Fallback for any disconnected/cyclic nodes
     for n in &proj.nodes {
         if visited.insert(n.id.clone()) {
-            out.push((n.id.clone(), n.name.clone(), n.kind.short_tag(), n.visible, 0));
+            out.push((n.id.clone(), n.name.clone(), n.kind, n.visible, 0));
         }
     }
     out
@@ -814,113 +1184,162 @@ fn build_tree_order(proj: &Project, query: &str) -> Vec<(String, String, &'stati
 impl WinterStudio {
     fn ui_inspector(&mut self, ui: &mut egui::Ui) {
         let Some(sel_id) = self.selected_id.clone() else {
-            card(ui, "World Environment", |ui| {
-                ui.add(egui::Slider::new(&mut self.edited_project.world.gravity, -40.0..=0.0).text("Gravity"));
-                ui.add(egui::Slider::new(&mut self.edited_project.world.ambient_strength, 0.0..=1.0).text("Ambient"));
-                ui.add(egui::Slider::new(&mut self.edited_project.world.fog_density, 0.0..=0.06).text("Fog"));
-                ui.checkbox(&mut self.edited_project.world.shadows_enabled, "Directional Shadows");
-                ui.checkbox(&mut self.edited_project.world.bloom_enabled, "Emissive Glow");
-            });
+            theme::section_title(ui, "World Environment");
+            theme::pro_slider(ui, "Gravity", &mut self.edited_project.world.gravity, -40.0..=0.0, -22.0);
+            theme::pro_slider(ui, "Ambient", &mut self.edited_project.world.ambient_strength, 0.0..=1.0, 0.32);
+            theme::pro_slider(ui, "Fog", &mut self.edited_project.world.fog_density, 0.0..=0.05, 0.011);
+            theme::pro_checkbox(ui, &mut self.edited_project.world.shadows_enabled, "Directional Shadows");
+            theme::pro_checkbox(ui, &mut self.edited_project.world.bloom_enabled, "Emissive Bloom");
+            theme::pro_checkbox(ui, &mut self.edited_project.world.aces_tonemap, "ACES Filmic Tone Mapping");
+            theme::pro_checkbox(ui, &mut self.edited_project.world.show_stars, "Night Sky Stars");
             return;
         };
 
         let disabled = self.playing;
+        let script_exports: Vec<(String, f64)> = self
+            .edited_project
+            .find_node(&sel_id)
+            .and_then(|n| n.script.as_ref())
+            .and_then(|k| self.edited_project.scripts.get(k))
+            .map(|src| extract_exports(src))
+            .unwrap_or_default();
+
         let Some(node) = self.edited_project.find_node_mut(&sel_id) else {
             return;
         };
 
         egui::ScrollArea::vertical().show(ui, |ui| {
             ui.add_enabled_ui(!disabled, |ui| {
-                card(ui, "Node", |ui| {
+                ui.horizontal(|ui| {
+                    let (r, _) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
+                    icons::paint(ui.painter(), r.center(), 13.0, icon_for_kind(node.kind), theme::FROST);
+                    ui.add(egui::TextEdit::singleline(&mut node.name).desired_width(f32::INFINITY));
+                });
+                ui.horizontal(|ui| {
+                    theme::pro_checkbox(ui, &mut node.visible, "Visible");
+                    if node.kind == NodeKind::Mesh3D || node.kind.is_2d() {
+                        theme::pro_checkbox(ui, &mut node.cast_shadow, "Shadow");
+                    }
+                });
+
+                ui.separator();
+                theme::section_title(ui, "Transform");
+                theme::axis_vec3(ui, "Position", &mut node.position, 0.1);
+                theme::axis_vec3(ui, "Rotation", &mut node.rotation, 1.0);
+                theme::axis_vec3(ui, "Scale", &mut node.scale, 0.05);
+
+                ui.separator();
+                theme::section_title(ui, "Appearance");
+                let mut rgba = node.color.to_u8();
+                ui.horizontal(|ui| {
+                    ui.allocate_ui(vec2(72.0, 18.0), |ui| {
+                        ui.label(RichText::new("Color").size(11.5).color(theme::MUTED));
+                    });
+                    if ui.color_edit_button_srgba_unmultiplied(&mut rgba).changed() {
+                        node.color = Color::from_u8(rgba[0], rgba[1], rgba[2], rgba[3]);
+                    }
+                    ui.label(RichText::new(node.color.to_hex()).monospace().size(11.0).color(theme::MUTED2));
+                });
+
+                if node.kind == NodeKind::Mesh3D {
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new(node.kind.short_tag()).monospace().color(theme::FROST));
-                        ui.text_edit_singleline(&mut node.name);
+                        ui.allocate_ui(vec2(72.0, 18.0), |ui| {
+                            ui.label(RichText::new("Mesh").size(11.5).color(theme::MUTED));
+                        });
+                        egui::ComboBox::from_id_salt("mesh_shape")
+                            .selected_text(format!("{:?}", node.mesh))
+                            .show_ui(ui, |ui| {
+                                for m in MeshShape::ALL {
+                                    ui.selectable_value(&mut node.mesh, m, format!("{m:?}"));
+                                }
+                            });
                     });
                     ui.horizontal(|ui| {
-                        ui.checkbox(&mut node.visible, "Visible");
-                        if node.kind == NodeKind::Mesh3D || node.kind.is_2d() {
-                            ui.checkbox(&mut node.cast_shadow, "Cast Shadow");
+                        ui.allocate_ui(vec2(72.0, 18.0), |ui| {
+                            ui.label(RichText::new("Pattern").size(11.5).color(theme::MUTED));
+                        });
+                        egui::ComboBox::from_id_salt("mat_pattern")
+                            .selected_text(format!("{:?}", node.pattern))
+                            .show_ui(ui, |ui| {
+                                for p in MaterialPattern::ALL {
+                                    ui.selectable_value(&mut node.pattern, p, format!("{p:?}"));
+                                }
+                            });
+                    });
+                    theme::pro_slider(ui, "Emissive", &mut node.emissive, 0.0..=1.5, 0.0);
+                    theme::pro_slider(ui, "Metallic", &mut node.metallic, 0.0..=1.0, 0.15);
+                    theme::pro_slider(ui, "Roughness", &mut node.roughness, 0.05..=1.0, 0.45);
+                    theme::pro_checkbox(ui, &mut node.wireframe, "Wireframe");
+
+                    if node.mesh == MeshShape::Terrain {
+                        ui.separator();
+                        theme::section_title(ui, "Terrain Heightmap");
+                        theme::pro_slider(ui, "Amplitude", &mut node.terrain_height, 0.2..=6.0, 2.2);
+                        let mut sd = node.terrain_subdiv as f32;
+                        if theme::pro_slider(ui, "Detail", &mut sd, 8.0..=32.0, 18.0) {
+                            node.terrain_subdiv = sd.round() as u32;
+                        }
+                        ui.horizontal(|ui| {
+                            ui.allocate_ui(vec2(72.0, 18.0), |ui| {
+                                ui.label(RichText::new("Seed").size(11.5).color(theme::MUTED));
+                            });
+                            ui.add(egui::DragValue::new(&mut node.terrain_seed).speed(1.0));
+                        });
+                    }
+                }
+
+                if node.kind == NodeKind::Text2D {
+                    ui.text_edit_singleline(&mut node.text);
+                    theme::pro_slider(ui, "Font Size", &mut node.font_size, 10.0..=64.0, 22.0);
+                }
+
+                if node.kind == NodeKind::Light3D {
+                    theme::seg_group(ui, |ui| {
+                        if theme::seg_tab(ui, "Directional", node.light_kind == LightKind::Directional) {
+                            node.light_kind = LightKind::Directional;
+                        }
+                        if theme::seg_tab(ui, "Point", node.light_kind == LightKind::Point) {
+                            node.light_kind = LightKind::Point;
                         }
                     });
-                });
+                    theme::pro_slider(ui, "Intensity", &mut node.light_intensity, 0.0..=3.0, 1.25);
+                    if node.light_kind == LightKind::Point {
+                        theme::pro_slider(ui, "Range", &mut node.light_range, 2.0..=40.0, 18.0);
+                    }
+                }
 
-                card(ui, "Transform", |ui| {
-                    vec3_row(ui, "Pos", &mut node.position, 0.1);
-                    vec3_row(ui, "Rot", &mut node.rotation, 1.0);
-                    vec3_row(ui, "Scale", &mut node.scale, 0.05);
-                });
+                if node.kind == NodeKind::Camera3D {
+                    theme::pro_slider(ui, "FOV", &mut node.fov_deg, 30.0..=100.0, 55.0);
+                }
 
-                card(ui, "Material & Visuals", |ui| {
-                    let mut rgba = node.color.to_u8();
-                    ui.horizontal(|ui| {
-                        ui.label("Color");
-                        if ui.color_edit_button_srgba_unmultiplied(&mut rgba).changed() {
-                            node.color = Color::from_u8(rgba[0], rgba[1], rgba[2], rgba[3]);
+                ui.separator();
+                theme::section_title(ui, "Physics");
+                theme::pro_checkbox(ui, &mut node.physics.enabled, "Simulate Physics");
+                if node.physics.enabled {
+                    theme::pro_checkbox(ui, &mut node.physics.is_static, "Static Collider");
+                    if !node.physics.is_static {
+                        theme::pro_slider(ui, "Gravity ×", &mut node.physics.gravity_scale, 0.0..=3.0, 1.0);
+                        theme::pro_slider(ui, "Bounce", &mut node.physics.restitution, 0.0..=1.0, 0.12);
+                    }
+                }
+
+                ui.separator();
+                theme::section_title(ui, "WinterScript");
+                let mut sc = node.script.clone().unwrap_or_default();
+                if ui.add(egui::TextEdit::singleline(&mut sc).hint_text("scripts/player.ws").desired_width(f32::INFINITY)).changed() {
+                    node.script = if sc.trim().is_empty() { None } else { Some(sc) };
+                }
+                if !script_exports.is_empty() {
+                    ui.add_space(4.0);
+                    for (var_name, default_val) in script_exports {
+                        let cur = *node.script_vars.get(&var_name).unwrap_or(&default_val) as f32;
+                        let mut f = cur;
+                        let hi = (default_val.abs() as f32 * 3.0).max(20.0);
+                        if theme::pro_slider(ui, &var_name, &mut f, 0.0..=hi, default_val as f32) {
+                            node.script_vars.insert(var_name, f as f64);
                         }
-                    });
-
-                    if node.kind == NodeKind::Mesh3D {
-                        ui.horizontal(|ui| {
-                            ui.label("Mesh");
-                            egui::ComboBox::from_id_salt("mesh_shape")
-                                .selected_text(format!("{:?}", node.mesh))
-                                .show_ui(ui, |ui| {
-                                    for m in MeshShape::ALL {
-                                        ui.selectable_value(&mut node.mesh, m, format!("{m:?}"));
-                                    }
-                                });
-                        });
-                        ui.horizontal(|ui| {
-                            ui.label("Pattern");
-                            egui::ComboBox::from_id_salt("mat_pattern")
-                                .selected_text(format!("{:?}", node.pattern))
-                                .show_ui(ui, |ui| {
-                                    for p in MaterialPattern::ALL {
-                                        ui.selectable_value(&mut node.pattern, p, format!("{p:?}"));
-                                    }
-                                });
-                        });
-                        ui.add(egui::Slider::new(&mut node.emissive, 0.0..=1.5).text("Emissive"));
-                        ui.add(egui::Slider::new(&mut node.metallic, 0.0..=1.0).text("Metallic"));
-                        ui.add(egui::Slider::new(&mut node.roughness, 0.05..=1.0).text("Roughness"));
-                        ui.checkbox(&mut node.wireframe, "Wireframe");
                     }
-
-                    if node.kind == NodeKind::Text2D {
-                        ui.label("Text");
-                        ui.text_edit_singleline(&mut node.text);
-                        ui.add(egui::DragValue::new(&mut node.font_size).speed(0.5).prefix("Size "));
-                    }
-
-                    if node.kind == NodeKind::Light3D {
-                        ui.horizontal(|ui| {
-                            ui.selectable_value(&mut node.light_kind, LightKind::Directional, "Directional");
-                            ui.selectable_value(&mut node.light_kind, LightKind::Point, "Point");
-                        });
-                        ui.add(egui::Slider::new(&mut node.light_intensity, 0.0..=3.0).text("Intensity"));
-                    }
-
-                    if node.kind == NodeKind::Camera3D {
-                        ui.add(egui::Slider::new(&mut node.fov_deg, 30.0..=100.0).text("FOV"));
-                    }
-                });
-
-                card(ui, "Physics & Script", |ui| {
-                    ui.checkbox(&mut node.physics.enabled, "Physics Enabled");
-                    if node.physics.enabled {
-                        ui.horizontal(|ui| {
-                            ui.checkbox(&mut node.physics.is_static, "Static");
-                            ui.add(egui::DragValue::new(&mut node.physics.gravity_scale).speed(0.05).prefix("Gravity × "));
-                        });
-                    }
-                    ui.horizontal(|ui| {
-                        ui.label("Script");
-                        let mut sc = node.script.clone().unwrap_or_default();
-                        if ui.text_edit_singleline(&mut sc).changed() {
-                            node.script = if sc.trim().is_empty() { None } else { Some(sc) };
-                        }
-                    });
-                });
+                }
             });
         });
     }
@@ -935,11 +1354,11 @@ impl WinterStudio {
                         ui.selectable_value(&mut self.active_script_key, k.clone(), k);
                     }
                 });
-            if ui.small_button("+ New").clicked() {
+            if theme::soft_btn(ui, "+ New").clicked() {
                 let k = format!("scripts/script_{}.ws", keys.len() + 1);
                 self.edited_project.scripts.insert(
                     k.clone(),
-                    "// WinterScript\nfn on_ready() {\n}\n\nfn on_update(dt) {\n}\n".into(),
+                    "// WinterScript 2.0\n@export speed = 6.0\n\nfn on_ready() {\n}\n\nfn on_update(dt) {\n}\n".into(),
                 );
                 self.active_script_key = k;
             }
@@ -949,13 +1368,13 @@ impl WinterStudio {
         if let Some(code) = self.edited_project.scripts.get_mut(&self.active_script_key) {
             match compile_script(code) {
                 Ok(_) => {
-                    ui.label(RichText::new("● Valid WinterScript").color(theme::OK_GREEN).size(11.5));
+                    ui.label(RichText::new("Valid WinterScript 2.0").color(theme::OK_GREEN).size(11.0));
                 }
                 Err(d) => {
                     ui.label(
-                        RichText::new(format!("● Line {}:{} — {}", d.line, d.col, d.message))
+                        RichText::new(format!("Line {}:{} — {}", d.line, d.col, d.message))
                             .color(theme::DANGER)
-                            .size(11.5),
+                            .size(11.0),
                     );
                 }
             }
@@ -964,7 +1383,7 @@ impl WinterStudio {
                     egui::TextEdit::multiline(code)
                         .font(egui::TextStyle::Monospace)
                         .desired_width(f32::INFINITY)
-                        .desired_rows(24),
+                        .desired_rows(26),
                 );
             });
         } else {
@@ -973,58 +1392,155 @@ impl WinterStudio {
     }
 
     fn ui_memory_editor(&mut self, ui: &mut egui::Ui) {
-        card(ui, ".winter/GameSoul.md", |ui| {
-            ui.add(egui::TextEdit::multiline(&mut self.memory_soul).desired_width(f32::INFINITY).desired_rows(7));
-        });
-        card(ui, ".winter/build-plan.md", |ui| {
-            ui.add(egui::TextEdit::multiline(&mut self.memory_plan).desired_width(f32::INFINITY).desired_rows(7));
-        });
-        if ui.button("Save .winter Memory").clicked() {
+        theme::section_title(ui, ".winter/GameSoul.md");
+        ui.add(egui::TextEdit::multiline(&mut self.memory_soul).desired_width(f32::INFINITY).desired_rows(8));
+        theme::section_title(ui, ".winter/build-plan.md");
+        ui.add(egui::TextEdit::multiline(&mut self.memory_plan).desired_width(f32::INFINITY).desired_rows(8));
+        ui.add_space(6.0);
+        if theme::primary_btn(ui, "Save .winter Memory").clicked() {
             let _ = memory::write_memory_file(&self.project_dir, "soul", &self.memory_soul);
             let _ = memory::write_memory_file(&self.project_dir, "plan", &self.memory_plan);
             self.set_toast("Saved .winter memory");
         }
     }
 
+    fn ui_prefabs_and_audio(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.label(RichText::new("3D & 2D PREFABS").strong().size(10.0).color(theme::MUTED2));
+                ui.horizontal_wrapped(|ui| {
+                    for (lbl, key) in [
+                        ("Terrain", "terrain"),
+                        ("Pine Tree", "tree"),
+                        ("Ice Ramp", "ramp"),
+                        ("Archway", "arch"),
+                        ("Stairs", "stairs"),
+                        ("Boulder", "rock"),
+                        ("Point Light", "point_light"),
+                        ("Particles", "particles"),
+                        ("Rect 2D", "rect2d"),
+                        ("Circle 2D", "circle2d"),
+                    ] {
+                        if theme::soft_btn(ui, lbl).clicked() && !self.playing {
+                            self.spawn_prefab(key);
+                        }
+                    }
+                });
+            });
+            ui.separator();
+            ui.vertical(|ui| {
+                ui.label(RichText::new("PROCEDURAL SFX SYNTH (CLICK TO AUDITION)").strong().size(10.0).color(theme::MUTED2));
+                ui.horizontal_wrapped(|ui| {
+                    for preset in SFX_PRESETS {
+                        if theme::soft_btn(ui, preset).clicked() {
+                            sfx::play_async(preset);
+                            self.set_toast(format!("Played SFX: {preset}"));
+                        }
+                    }
+                });
+            });
+        });
+    }
+
+    fn ui_console(&mut self, ui: &mut egui::Ui) {
+        egui::ScrollArea::vertical().stick_to_bottom(true).show(ui, |ui| {
+            if let Some(ref rt) = self.runtime {
+                for entry in &rt.console {
+                    let c = if entry.level == "error" { theme::DANGER } else { theme::MUTED };
+                    ui.label(RichText::new(format!("[{:.2}s] {}", entry.time, entry.message)).color(c).monospace().size(11.5));
+                }
+            } else {
+                ui.label(RichText::new("Press Play (F5) to inspect live WinterScript console logs.").color(theme::MUTED2).size(11.5));
+            }
+        });
+    }
+
+    fn ui_scenes(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            for name in self.edited_project.list_scenes() {
+                let active = name == self.edited_project.active_scene;
+                if theme::seg_tab(ui, &name, active) && !active && !self.playing {
+                    self.push_undo();
+                    if self.edited_project.switch_scene(&name).is_ok() {
+                        self.selected_id = self.edited_project.nodes.first().map(|n| n.id.clone());
+                        self.set_toast(format!("Switched to scene `{name}`"));
+                    }
+                }
+            }
+            ui.separator();
+            ui.add(egui::TextEdit::singleline(&mut self.new_scene_name).hint_text("level_2").desired_width(110.0));
+            if theme::soft_btn(ui, "+ Create Scene").clicked() && !self.new_scene_name.trim().is_empty() && !self.playing {
+                self.push_undo();
+                let name = self.new_scene_name.trim().to_string();
+                let (tpl, _) = templates::build_template("blank", Some(&name));
+                match self.edited_project.create_scene(&name, tpl.nodes) {
+                    Ok(()) => {
+                        let _ = self.edited_project.switch_scene(&name);
+                        self.selected_id = self.edited_project.nodes.first().map(|n| n.id.clone());
+                        self.new_scene_name.clear();
+                        self.set_toast(format!("Created scene `{name}`"));
+                    }
+                    Err(e) => self.set_toast(e),
+                }
+            }
+        });
+    }
+
+    fn ui_agent_feed(&mut self, ui: &mut egui::Ui) {
+        egui::ScrollArea::vertical().stick_to_bottom(true).show(ui, |ui| {
+            if self.agent_feed.is_empty() {
+                ui.label(
+                    RichText::new("No live MCP edits yet. Connect Claude Code, Codex, Cursor, or Antigravity via Agents.")
+                        .color(theme::MUTED2)
+                        .size(11.5),
+                );
+            } else {
+                for line in &self.agent_feed {
+                    ui.label(RichText::new(line).monospace().color(theme::FROST).size(11.5));
+                }
+            }
+        });
+    }
+
     fn ui_agents_modal(&mut self, ctx: &egui::Context) {
         let mut open = self.show_agents_modal;
-        egui::Window::new("⚡ Connect Coding Agents")
+        egui::Window::new("Connect Coding Agents")
             .open(&mut open)
             .resizable(true)
             .default_width(540.0)
             .show(ctx, |ui| {
                 ui.label(
-                    RichText::new("One-setup MCP connector in pure Rust — zero Node or external dependencies.")
+                    RichText::new("Frictionless one-setup MCP connector in pure Rust — works with all 18 mainstream agents.")
                         .color(theme::MUTED)
-                        .size(12.5),
+                        .size(12.0),
                 );
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
-                    let all_btn = egui::Button::new(RichText::new("⚡ Connect All Detected").strong().color(theme::BG0))
-                        .fill(theme::FROST);
-                    if ui.add(all_btn).clicked() {
+                    if theme::primary_btn(ui, "Connect All Detected").clicked() {
                         let res = connect::connect_all_detected(false);
                         let ok_n = res.iter().filter(|(_, r)| r.is_ok()).count();
                         self.agents_status = format!("Connected {ok_n} coding agent(s) to `winter mcp`.");
                     }
-                    if ui.button("Copy CLI (`winter setup all`)").clicked() {
+                    if theme::soft_btn(ui, "Copy `winter setup all`").clicked() {
                         ctx.copy_text("winter setup all --yes".into());
                         self.agents_status = "Copied `winter setup all --yes`".into();
                     }
                 });
                 if !self.agents_status.is_empty() {
                     ui.add_space(4.0);
-                    ui.label(RichText::new(&self.agents_status).color(theme::OK_GREEN).size(12.0));
+                    ui.label(RichText::new(&self.agents_status).color(theme::OK_GREEN).size(11.5));
                 }
                 ui.separator();
 
-                egui::ScrollArea::vertical().max_height(390.0).show(ui, |ui| {
+                egui::ScrollArea::vertical().max_height(380.0).show(ui, |ui| {
                     for &kind in &FEATURED_AGENTS {
                         self.agent_row(ui, ctx, kind);
                     }
                     ui.add_space(4.0);
-                    let more_lbl = if self.show_all_agents { "▴ Hide additional agents" } else { "▾ Show 12 more coding agents" };
-                    ui.toggle_value(&mut self.show_all_agents, more_lbl);
+                    let more_lbl = if self.show_all_agents { "Hide additional agents" } else { "Show 12 more coding agents" };
+                    if theme::soft_btn(ui, more_lbl).clicked() {
+                        self.show_all_agents = !self.show_all_agents;
+                    }
                     if self.show_all_agents {
                         ui.add_space(4.0);
                         for &kind in &AgentKind::ALL {
@@ -1043,40 +1559,35 @@ impl WinterStudio {
         let detected = connect::is_detected(kind);
         egui::Frame::NONE
             .fill(theme::BG2)
-            .corner_radius(CornerRadius::same(8))
+            .corner_radius(CornerRadius::same(7))
             .inner_margin(egui::Margin::symmetric(10, 7))
             .stroke(Stroke::new(1.0, if connected { theme::OK_GREEN } else { theme::BORDER }))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.vertical(|ui| {
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new(kind.name()).strong().size(13.0));
+                            ui.label(RichText::new(kind.name()).strong().size(12.5));
                             if connected {
-                                ui.label(RichText::new("● Connected").color(theme::OK_GREEN).size(11.0));
+                                ui.label(RichText::new("Connected").color(theme::OK_GREEN).size(10.5));
                             } else if detected {
-                                ui.label(RichText::new("Detected").color(theme::FROST).size(11.0));
+                                ui.label(RichText::new("Detected").color(theme::FROST).size(10.5));
                             }
                         });
-                        ui.label(RichText::new(kind.subtitle()).color(theme::MUTED).size(11.5));
+                        ui.label(RichText::new(kind.subtitle()).color(theme::MUTED).size(11.0));
                     });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if connected {
-                            if ui.button("Disconnect").clicked() {
+                            if theme::soft_btn(ui, "Disconnect").clicked() {
                                 match connect::disconnect(kind) {
                                     Ok(m) | Err(m) => self.agents_status = m,
                                 }
                             }
-                        } else {
-                            let btn = egui::Button::new(RichText::new("Connect").color(theme::FROST))
-                                .fill(theme::ICE_FILL)
-                                .stroke(Stroke::new(1.0, theme::ICE));
-                            if ui.add(btn).clicked() {
-                                match connect::connect(kind, None, false) {
-                                    Ok(m) | Err(m) => self.agents_status = m,
-                                }
+                        } else if theme::primary_btn(ui, "Connect").clicked() {
+                            match connect::connect(kind, None, false) {
+                                Ok(m) | Err(m) => self.agents_status = m,
                             }
                         }
-                        if ui.small_button("Copy").clicked() {
+                        if theme::soft_btn(ui, "Copy CLI").clicked() {
                             ctx.copy_text(connect::copy_snippet(kind));
                             self.agents_status = format!("Copied setup command for {}", kind.name());
                         }
@@ -1085,29 +1596,52 @@ impl WinterStudio {
             });
         ui.add_space(4.0);
     }
-}
 
-fn card(ui: &mut egui::Ui, title: &str, add_contents: impl FnOnce(&mut egui::Ui)) {
-    egui::Frame::NONE
-        .fill(theme::BG2)
-        .corner_radius(CornerRadius::same(8))
-        .inner_margin(egui::Margin::symmetric(10, 8))
-        .stroke(Stroke::new(1.0, theme::BORDER))
-        .show(ui, |ui| {
-            ui.label(RichText::new(title.to_ascii_uppercase()).strong().size(10.5).color(theme::MUTED));
-            ui.add_space(4.0);
-            add_contents(ui);
-        });
-    ui.add_space(6.0);
-}
-
-fn vec3_row(ui: &mut egui::Ui, label: &str, v: &mut Vec3, speed: f32) {
-    ui.horizontal(|ui| {
-        ui.allocate_ui(egui::vec2(38.0, 18.0), |ui| {
-            ui.label(RichText::new(label).color(theme::MUTED).size(11.5));
-        });
-        ui.add(egui::DragValue::new(&mut v.x).speed(speed).prefix("X "));
-        ui.add(egui::DragValue::new(&mut v.y).speed(speed).prefix("Y "));
-        ui.add(egui::DragValue::new(&mut v.z).speed(speed).prefix("Z "));
-    });
+    fn ui_command_palette(&mut self, ctx: &egui::Context) {
+        let mut open = self.show_palette;
+        egui::Window::new("Command Palette")
+            .title_bar(false)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_TOP, vec2(0.0, 72.0))
+            .default_width(420.0)
+            .show(ctx, |ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.palette_query)
+                        .hint_text("Type a command (terrain, export, play, agents, tree...)")
+                        .desired_width(f32::INFINITY),
+                );
+                ui.separator();
+                let q = self.palette_query.to_ascii_lowercase();
+                let actions = [
+                    ("Play / Stop Simulation", "play"),
+                    ("Export Playable HTML5 Web Game", "export"),
+                    ("Connect AI Coding Agents", "agents"),
+                    ("Add Procedural Alpine Terrain", "terrain"),
+                    ("Add Stylized Pine Tree", "tree"),
+                    ("Add Ice Ramp (Wedge)", "ramp"),
+                    ("Add Frost Archway", "arch"),
+                    ("Add Point Light", "point_light"),
+                    ("Focus Camera on Selected Node", "focus"),
+                    ("Save Project (winter.toml)", "save"),
+                ];
+                for (label, cmd) in actions {
+                    if !q.is_empty() && !label.to_ascii_lowercase().contains(&q) && !cmd.contains(&q) {
+                        continue;
+                    }
+                    if theme::soft_btn(ui, label).clicked() {
+                        match cmd {
+                            "play" => if self.playing { self.stop_play(); } else { self.start_play(); },
+                            "export" => self.export_web(),
+                            "agents" => self.show_agents_modal = true,
+                            "focus" => self.focus_selected(),
+                            "save" => self.save_disk(),
+                            other => self.spawn_prefab(other),
+                        }
+                        open = false;
+                    }
+                }
+            });
+        self.show_palette = open;
+    }
 }

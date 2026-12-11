@@ -171,6 +171,77 @@ fn tool_defs() -> Vec<Value> {
             }
         }),
         json!({
+            "name": "winter_duplicate_node",
+            "description": "Duplicate an existing scene node with a slight offset.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "node": { "type": "string" } },
+                "required": ["node"]
+            }
+        }),
+        json!({
+            "name": "winter_generate_terrain",
+            "description": "Generate a procedural 3D heightmap terrain mesh with altitude shading and collision.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string" },
+                    "seed": { "type": "integer" },
+                    "size": { "type": "number" },
+                    "height": { "type": "number" },
+                    "subdiv": { "type": "integer" }
+                }
+            }
+        }),
+        json!({
+            "name": "winter_import_obj",
+            "description": "Import a Wavefront .obj mesh file as a Mesh3D node.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "name": { "type": "string" },
+                    "position": {},
+                    "color": {}
+                },
+                "required": ["path"]
+            }
+        }),
+        json!({
+            "name": "winter_list_scenes",
+            "description": "List all scenes in the current project.",
+            "inputSchema": { "type": "object", "properties": {} }
+        }),
+        json!({
+            "name": "winter_create_scene",
+            "description": "Create a new scene inside the project.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string" },
+                    "template": { "type": "string" }
+                },
+                "required": ["name"]
+            }
+        }),
+        json!({
+            "name": "winter_switch_scene",
+            "description": "Switch the active scene in the project.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "name": { "type": "string" } },
+                "required": ["name"]
+            }
+        }),
+        json!({
+            "name": "winter_export_web",
+            "description": "Export a standalone playable single-file HTML5 Web game.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "out": { "type": "string" } }
+            }
+        }),
+        json!({
             "name": "winter_reparent_node",
             "description": "Change a node's parent id (empty string for root).",
             "inputSchema": {

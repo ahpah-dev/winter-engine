@@ -106,6 +106,7 @@ fn run() -> Result<(), String> {
         "screenshot" | "shot" => cmd_screenshot(rest),
         "verify" => cmd_verify(rest),
         "sfx" => cmd_sfx(rest),
+        "export" => cmd_export(rest),
         "templates" => {
             for t in TEMPLATES {
                 println!("{:<16} {:<6} {}", t.id, t.mode.label(), t.description);
@@ -391,6 +392,33 @@ fn cmd_sfx(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn cmd_export(args: &[String]) -> Result<(), String> {
+    let mut out = "dist/index.html".to_string();
+    let mut dir = std::env::current_dir().map_err(|e| e.to_string())?;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--out" | "-o" => {
+                i += 1;
+                out = args.get(i).cloned().ok_or("missing --out path")?;
+            }
+            "--dir" | "-d" => {
+                i += 1;
+                dir = PathBuf::from(args.get(i).ok_or("missing --dir path")?);
+            }
+            "--target" | "-t" => {
+                i += 1;
+                let _ = args.get(i);
+            }
+            other => return Err(format!("unknown option `{other}`")),
+        }
+        i += 1;
+    }
+    let res = ops::execute_tool("winter_export_web", &json!({ "out": out }), &dir)?;
+    println!("{}", res.text);
+    Ok(())
+}
+
 fn print_help() {
     println!(
         "Winter Engine v{} — Minimalist AI-native 2D & 3D game engine in pure Rust (Unlicense)
@@ -406,6 +434,7 @@ USAGE:
   winter tool <slug> [--args '<json>'] Run any MCP tool from the shell (`--list` for all)
   winter screenshot [--target scene|game|viewport] [--out shot.png]
   winter verify [--steps 30]           Run headless simulation verification probe
+  winter export [--out dist/index.html] Export standalone playable HTML5 web game
   winter sfx <preset> [--out file.wav] Synthesize procedural WAV SFX
   winter templates                     List built-in 2D & 3D templates
 

@@ -1,6 +1,7 @@
-//! Deterministic 2D & 3D runtime world: physics, raycasting, particles, camera shake, and WinterScript host.
+//! Upgraded deterministic 2D & 3D runtime world: grounded character physics, dynamic-dynamic collisions,
+//! terrain height collisions, spatial queries, particles, camera shake, multi-scene switching, and WinterScript 2.0 host.
 use crate::math::{Color, Vec3};
-use crate::scene::{DimensionMode, MeshShape, NodeKind, Project, SceneNode};
+use crate::scene::{sample_terrain_height, DimensionMode, MeshShape, NodeKind, Project, SceneNode};
 use crate::script::{call_fn, compile_script, init_vm, EngineHost, Program, ScriptDiagnostic, Val, VmState};
 use crate::sfx;
 use std::collections::{HashMap, HashSet};
@@ -77,9 +78,11 @@ pub struct WorldRuntime {
     pub errors: Vec<String>,
     pub sfx_events: Vec<String>,
     pub particles: Vec<ParticleInstance>,
+    pub grounded: HashSet<String>,
     pub shake_intensity: f32,
     pub shake_time_left: f32,
     pub play_audio: bool,
+    pending_scene_switch: Option<String>,
     compiled: HashMap<String, Program>,
     vms: HashMap<String, VmState>,
     rng: u64,
@@ -99,9 +102,11 @@ impl WorldRuntime {
             errors: Vec::new(),
             sfx_events: Vec::new(),
             particles: Vec::new(),
+            grounded: HashSet::new(),
             shake_intensity: 0.0,
             shake_time_left: 0.0,
             play_audio: false,
+            pending_scene_switch: None,
             compiled: HashMap::new(),
             vms: HashMap::new(),
             rng: 0x517C_C1B7_2722_0A95,
@@ -157,19 +162,19 @@ impl WorldRuntime {
             return;
         }
         self.ready_done = true;
-        let targets: Vec<(String, String)> = self
+        let targets: Vec<(String, String, std::collections::BTreeMap<String, f64>)> = self
             .project
             .nodes
             .iter()
-            .filter_map(|n| n.script.as_ref().map(|s| (n.id.clone(), s.clone())))
+            .filter_map(|n| n.script.as_ref().map(|s| (n.id.clone(), s.clone(), n.script_vars.clone())))
             .collect();
-        for (node_id, script_key) in targets {
+        for (node_id, script_key, overrides) in targets {
             let Some(prog) = self.compiled.get(&script_key).cloned() else {
                 continue;
             };
             let mut vm = self.vms.remove(&node_id).unwrap_or_else(VmState::new);
             let mut host = RuntimeHost { rt: self, self_id: node_id.clone() };
-            if let Err(e) = init_vm(&prog, &mut vm, &mut host) {
+            if let Err(e) = init_vm(&prog, &mut vm, &overrides, &mut host) {
                 host.rt.record_err(&node_id, &e);
             }
             if let Err(e) = call_fn(&prog, "on_ready", Vec::new(), &mut vm, &mut host) {
@@ -186,7 +191,7 @@ impl WorldRuntime {
     }
 
     pub fn emit_burst(&mut self, pos: Vec3, color: Color, count: usize, speed: f32, is_2d: bool) {
-        let cap = 360usize;
+        let cap = 420usize;
         for _ in 0..count.min(48) {
             if self.particles.len() >= cap {
                 self.particles.remove(0);
@@ -252,7 +257,21 @@ impl WorldRuntime {
             self.vms.insert(node_id, vm);
         }
 
-        // 2. Step continuous NodeKind::Particles emitters & existing particle pool
+        // Apply deferred scene switch requested by script
+        if let Some(next_scene) = self.pending_scene_switch.take() {
+            if let Err(e) = self.project.switch_scene(&next_scene) {
+                self.log("error", format!("load_scene failed: {e}"));
+            } else {
+                self.vms.clear();
+                self.particles.clear();
+                self.grounded.clear();
+                self.ready_done = false;
+                self.ensure_ready();
+                self.log("info", format!("Switched to scene `{next_scene}`"));
+            }
+        }
+
+        // 2. Step continuous particle emitters & existing particles
         let emitters: Vec<(Vec3, Color, f32, f32, bool)> = self
             .project
             .nodes
@@ -280,7 +299,17 @@ impl WorldRuntime {
         }
         self.particles.retain(|p| p.age < p.lifetime);
 
-        // 3. Integrate physics
+        // 3. Collect terrain nodes for ground height queries
+        let terrains: Vec<(Vec3, Vec3, u64, f32)> = self
+            .project
+            .nodes
+            .iter()
+            .filter(|n| n.visible && n.kind == NodeKind::Mesh3D && n.mesh == MeshShape::Terrain)
+            .map(|n| (n.position, n.scale, n.terrain_seed, n.terrain_height))
+            .collect();
+
+        // 4. Integrate physics & floor/terrain ground tracking
+        self.grounded.clear();
         let gravity = self.project.world.gravity;
         let floor_y = self.project.world.floor_y;
         let is_2d = self.project.mode == DimensionMode::Mode2D;
@@ -297,24 +326,33 @@ impl WorldRuntime {
                 node.position.x += node.physics.velocity.x * dt;
                 node.position.y += node.physics.velocity.y * dt;
                 node.position.z += node.physics.velocity.z * dt;
-                if let Some(fy) = floor_y {
-                    let half_h = (node.scale.y.abs() * node.physics.collider_size.y) * 0.5;
-                    if node.position.y - half_h < fy {
-                        node.position.y = fy + half_h;
-                        if node.physics.velocity.y < 0.0 {
-                            node.physics.velocity.y = -node.physics.velocity.y * node.physics.restitution;
-                            if node.physics.velocity.y.abs() < 0.35 {
-                                node.physics.velocity.y = 0.0;
-                            }
-                        }
-                        node.physics.velocity.x *= node.physics.friction;
-                        node.physics.velocity.z *= node.physics.friction;
+
+                let half_h = (node.scale.y.abs() * node.physics.collider_size.y) * 0.5;
+                let mut ground_y = floor_y.unwrap_or(f32::NEG_INFINITY);
+                for &(tpos, tscale, seed, amp) in &terrains {
+                    let hx = tscale.x.abs() * 0.5;
+                    let hz = tscale.z.abs() * 0.5;
+                    if (node.position.x - tpos.x).abs() <= hx && (node.position.z - tpos.z).abs() <= hz {
+                        let ty = tpos.y + sample_terrain_height(node.position.x - tpos.x, node.position.z - tpos.z, seed, amp);
+                        ground_y = ground_y.max(ty);
                     }
+                }
+                if ground_y.is_finite() && node.position.y - half_h <= ground_y + 0.02 {
+                    node.position.y = ground_y + half_h;
+                    if node.physics.velocity.y <= 0.0 {
+                        self.grounded.insert(node.id.clone());
+                        node.physics.velocity.y = -node.physics.velocity.y * node.physics.restitution;
+                        if node.physics.velocity.y.abs() < 0.35 {
+                            node.physics.velocity.y = 0.0;
+                        }
+                    }
+                    node.physics.velocity.x *= node.physics.friction;
+                    node.physics.velocity.z *= node.physics.friction;
                 }
             }
         }
 
-        // 4. Resolve static-dynamic AABB overlaps & fire on_collide
+        // 5. Resolve static-dynamic AND dynamic-dynamic AABB overlaps & fire on_collide
         let pairs = self.detect_collisions();
         for (a_id, b_id) in pairs {
             self.resolve_pair(&a_id, &b_id);
@@ -349,12 +387,12 @@ impl WorldRuntime {
         let nodes = &self.project.nodes;
         for i in 0..nodes.len() {
             let a = &nodes[i];
-            if !a.visible || !a.physics.enabled {
+            if !a.visible || !a.physics.enabled || a.mesh == MeshShape::Terrain {
                 continue;
             }
             let (ca, ha) = Self::node_bounds(&self.project, a, is_2d);
             for b in nodes.iter().skip(i + 1) {
-                if !b.visible || !b.physics.enabled {
+                if !b.visible || !b.physics.enabled || b.mesh == MeshShape::Terrain {
                     continue;
                 }
                 if a.physics.is_static && b.physics.is_static {
@@ -403,13 +441,31 @@ impl WorldRuntime {
 
         if !a_static && b_static {
             self.project.nodes[ia].position = self.project.nodes[ia].position.add(push);
-            if push.y > 0.0 && self.project.nodes[ia].physics.velocity.y < 0.0 {
+            if push.y > 0.0 && self.project.nodes[ia].physics.velocity.y <= 0.0 {
                 self.project.nodes[ia].physics.velocity.y = 0.0;
+                self.grounded.insert(a_id.to_string());
             }
         } else if a_static && !b_static {
             self.project.nodes[ib].position = self.project.nodes[ib].position.sub(push);
-            if push.y < 0.0 && self.project.nodes[ib].physics.velocity.y < 0.0 {
+            if push.y < 0.0 && self.project.nodes[ib].physics.velocity.y <= 0.0 {
                 self.project.nodes[ib].physics.velocity.y = 0.0;
+                self.grounded.insert(b_id.to_string());
+            }
+        } else if !a_static && !b_static {
+            // Dynamic vs Dynamic mass-weighted impulse separation
+            let ma = self.project.nodes[ia].physics.mass.max(0.1);
+            let mb = self.project.nodes[ib].physics.mass.max(0.1);
+            let total = ma + mb;
+            self.project.nodes[ia].position = self.project.nodes[ia].position.add(push.scale(mb / total));
+            self.project.nodes[ib].position = self.project.nodes[ib].position.sub(push.scale(ma / total));
+            let n = push.normalized();
+            let rv = self.project.nodes[ia].physics.velocity.sub(self.project.nodes[ib].physics.velocity);
+            let vn = rv.dot(n);
+            if vn < 0.0 {
+                let e = self.project.nodes[ia].physics.restitution.max(self.project.nodes[ib].physics.restitution);
+                let j = -(1.0 + e) * vn / (1.0 / ma + 1.0 / mb);
+                self.project.nodes[ia].physics.velocity = self.project.nodes[ia].physics.velocity.add(n.scale(j / ma));
+                self.project.nodes[ib].physics.velocity = self.project.nodes[ib].physics.velocity.sub(n.scale(j / mb));
             }
         }
     }
@@ -525,8 +581,12 @@ impl<'a> EngineHost for RuntimeHost<'a> {
             ))),
             "sin" => Ok(Val::Num(args.first().map(|v| v.as_num()).unwrap_or(0.0).sin())),
             "cos" => Ok(Val::Num(args.first().map(|v| v.as_num()).unwrap_or(0.0).cos())),
+            "tan" => Ok(Val::Num(args.first().map(|v| v.as_num()).unwrap_or(0.0).tan())),
             "atan2" => Ok(Val::Num(
                 args.first().map(|v| v.as_num()).unwrap_or(0.0).atan2(args.get(1).map(|v| v.as_num()).unwrap_or(1.0)),
+            )),
+            "pow" => Ok(Val::Num(
+                args.first().map(|v| v.as_num()).unwrap_or(0.0).powf(args.get(1).map(|v| v.as_num()).unwrap_or(1.0)),
             )),
             "abs" => Ok(Val::Num(args.first().map(|v| v.as_num()).unwrap_or(0.0).abs())),
             "sign" => {
@@ -535,6 +595,7 @@ impl<'a> EngineHost for RuntimeHost<'a> {
             }
             "sqrt" => Ok(Val::Num(args.first().map(|v| v.as_num()).unwrap_or(0.0).max(0.0).sqrt())),
             "floor" => Ok(Val::Num(args.first().map(|v| v.as_num()).unwrap_or(0.0).floor())),
+            "ceil" => Ok(Val::Num(args.first().map(|v| v.as_num()).unwrap_or(0.0).ceil())),
             "round" => Ok(Val::Num(args.first().map(|v| v.as_num()).unwrap_or(0.0).round())),
             "min" => Ok(Val::Num(
                 args.first().map(|v| v.as_num()).unwrap_or(0.0).min(args.get(1).map(|v| v.as_num()).unwrap_or(0.0)),
@@ -554,6 +615,12 @@ impl<'a> EngineHost for RuntimeHost<'a> {
                 let t = args.get(2).map(|v| v.as_num()).unwrap_or(0.0);
                 Ok(Val::Num(a + (b - a) * t))
             }
+            "vec3_lerp" => {
+                let a = args.first().map(Val::as_vec3).unwrap_or(Vec3::ZERO);
+                let b = args.get(1).map(Val::as_vec3).unwrap_or(Vec3::ZERO);
+                let t = args.get(2).map(|v| v.as_num() as f32).unwrap_or(0.0);
+                Ok(Val::Vec3(a.lerp(b, t)))
+            }
             "smoothstep" => {
                 let a = args.first().map(|v| v.as_num()).unwrap_or(0.0);
                 let b = args.get(1).map(|v| v.as_num()).unwrap_or(1.0);
@@ -569,8 +636,8 @@ impl<'a> EngineHost for RuntimeHost<'a> {
                 Ok(Val::Num(if diff.abs() <= delta { target } else { cur + diff.signum() * delta }))
             }
             "dist" => {
-                let a = args.first().map(|v| v.as_vec3()).unwrap_or(Vec3::ZERO);
-                let b = args.get(1).map(|v| v.as_vec3()).unwrap_or(Vec3::ZERO);
+                let a = args.first().map(Val::as_vec3).unwrap_or(Vec3::ZERO);
+                let b = args.get(1).map(Val::as_vec3).unwrap_or(Vec3::ZERO);
                 Ok(Val::Num(a.dist(b) as f64))
             }
             "rand" => Ok(Val::Num(self.rt.next_rand())),
@@ -582,11 +649,16 @@ impl<'a> EngineHost for RuntimeHost<'a> {
             "str" => Ok(Val::Str(args.first().map(Val::display_str).unwrap_or_default())),
             "len" => Ok(Val::Num(match args.first() {
                 Some(Val::List(l)) => l.len() as f64,
+                Some(Val::Map(m)) => m.len() as f64,
                 Some(Val::Str(s)) => s.len() as f64,
                 _ => 0.0,
             })),
             "time" => Ok(Val::Num(self.rt.time as f64)),
             "self_id" => Ok(Val::Str(self_id)),
+            "is_on_floor" => {
+                let id = args.first().map(Val::display_str).unwrap_or(self_id);
+                Ok(Val::Bool(self.rt.grounded.contains(&id)))
+            }
             "self_pos" => {
                 let p = self.rt.project.find_node(&self_id).map(|n| n.position).unwrap_or(Vec3::ZERO);
                 Ok(Val::Vec3(p))
@@ -638,7 +710,7 @@ impl<'a> EngineHost for RuntimeHost<'a> {
                 Ok(Val::Nil)
             }
             "get_vel" => {
-                let id = args.first().map(Val::display_str).unwrap_or_else(|| self_id.clone());
+                let id = args.first().map(Val::display_str).unwrap_or(self_id);
                 let v = self.rt.project.find_node(&id).map(|n| n.physics.velocity).unwrap_or(Vec3::ZERO);
                 Ok(Val::Vec3(v))
             }
@@ -681,7 +753,7 @@ impl<'a> EngineHost for RuntimeHost<'a> {
                 Ok(Val::Nil)
             }
             "look_at" => {
-                let id = args.first().map(Val::display_str).unwrap_or_else(|| self_id.clone());
+                let id = args.first().map(Val::display_str).unwrap_or(self_id);
                 let target = args.get(1).map(Val::as_vec3).unwrap_or(Vec3::ZERO);
                 let pos = self.rt.project.world_position(&id);
                 let dir = target.sub(pos);
@@ -719,6 +791,59 @@ impl<'a> EngineHost for RuntimeHost<'a> {
                     Some(hit) => Ok(Val::Str(hit)),
                     None => Ok(Val::Nil),
                 }
+            }
+            "find_by_tag" => {
+                let tag = args.first().map(Val::display_str).unwrap_or_default();
+                let list = self
+                    .rt
+                    .project
+                    .nodes
+                    .iter()
+                    .filter(|n| n.visible && n.tags.iter().any(|t| t == &tag))
+                    .map(|n| Val::Str(n.id.clone()))
+                    .collect();
+                Ok(Val::List(list))
+            }
+            "nearest_with_tag" => {
+                let pos = args.first().map(Val::as_vec3).unwrap_or(Vec3::ZERO);
+                let tag = args.get(1).map(Val::display_str).unwrap_or_default();
+                let best = self
+                    .rt
+                    .project
+                    .nodes
+                    .iter()
+                    .filter(|n| n.visible && n.tags.iter().any(|t| t == &tag))
+                    .min_by(|a, b| {
+                        let da = self.rt.project.world_position(&a.id).dist(pos);
+                        let db = self.rt.project.world_position(&b.id).dist(pos);
+                        da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+                    })
+                    .map(|n| Val::Str(n.id.clone()))
+                    .unwrap_or(Val::Nil);
+                Ok(best)
+            }
+            "overlap_sphere" => {
+                let pos = args.first().map(Val::as_vec3).unwrap_or(Vec3::ZERO);
+                let rad = args.get(1).map(|v| v.as_num() as f32).unwrap_or(2.0);
+                let tag = args.get(2).map(Val::display_str).unwrap_or_default();
+                let list = self
+                    .rt
+                    .project
+                    .nodes
+                    .iter()
+                    .filter(|n| {
+                        n.visible
+                            && (tag.is_empty() || n.tags.iter().any(|t| t == &tag))
+                            && self.rt.project.world_position(&n.id).dist(pos) <= rad
+                    })
+                    .map(|n| Val::Str(n.id.clone()))
+                    .collect();
+                Ok(Val::List(list))
+            }
+            "load_scene" => {
+                let name = args.first().map(Val::display_str).unwrap_or_else(|| "main".into());
+                self.rt.pending_scene_switch = Some(name);
+                Ok(Val::Nil)
             }
             "set_color" => {
                 let id = args.first().map(Val::display_str).unwrap_or_default();
@@ -782,8 +907,7 @@ impl<'a> EngineHost for RuntimeHost<'a> {
                 }
                 if let Some(s) = args.get(4) {
                     node.scale = s.as_vec3();
-                }
-                if kind == NodeKind::Mesh3D {
+                } else if kind == NodeKind::Mesh3D {
                     node.mesh = MeshShape::Sphere;
                     node.scale = Vec3::new(0.45, 0.45, 0.45);
                     node.physics.enabled = true;

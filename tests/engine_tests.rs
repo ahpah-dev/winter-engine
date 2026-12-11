@@ -3,8 +3,8 @@ use winter_engine::connect::{self, AgentKind};
 use winter_engine::math::{parse_color, parse_vec3, Color, Vec3};
 use winter_engine::ops;
 use winter_engine::physics::WorldRuntime;
-use winter_engine::render::{render_project, EditorCamera, RenderOptions, RenderView};
-use winter_engine::script::compile_script;
+use winter_engine::render::{render_project, EditorCamera, GizmoMode, RenderOptions, RenderView};
+use winter_engine::script::{compile_script, extract_exports};
 use winter_engine::templates::{self, TEMPLATES};
 
 #[test]
@@ -40,6 +40,7 @@ fn all_templates_compile_and_render_cleanly() {
                 view: RenderView::GameCamera,
                 editor_cam: EditorCamera::default(),
                 selected_id: None,
+                gizmo_mode: GizmoMode::Move,
                 show_grid: true,
                 show_gizmos: false,
                 hud_lines: &rt.hud_lines,
@@ -69,6 +70,7 @@ fn hierarchical_transforms_particles_raycast_and_picking_work() {
         view: RenderView::Editor,
         editor_cam: EditorCamera::default(),
         selected_id: None,
+        gizmo_mode: GizmoMode::Move,
         show_grid: true,
         show_gizmos: true,
         hud_lines: &[],
@@ -86,6 +88,46 @@ fn hierarchical_transforms_particles_raycast_and_picking_work() {
         rt.step(1.0 / 60.0);
     }
     assert!(rt.raycast(Vec3::new(0.0, 5.0, 0.0), Vec3::new(0.0, -1.0, 0.0), 20.0, None).is_some());
+}
+
+#[test]
+fn winterscript_2_exports_dicts_terrain_scenes_and_web_export() {
+    let src = r#"
+@export speed = 9.5
+@export jump = 12.0
+fn on_ready() {
+    let stats = { hp: 100, tag: "hero" }
+    stats.hp = 85
+    let items = [1, 2, 3]
+    let sum = 0
+    for x in items {
+        sum += x
+    }
+    set_var("hp", stats.hp)
+    set_var("sum", sum)
+}
+"#;
+    assert_eq!(extract_exports(src), vec![("speed".into(), 9.5), ("jump".into(), 12.0)]);
+    assert!(compile_script(src).is_ok());
+
+    let tmp = std::env::temp_dir().join(format!("winter-v3-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    ops::execute_tool("winter_projects_create_local", &json!({ "dir": ".", "template": "3d-platformer" }), &tmp).unwrap();
+    ops::execute_tool("winter_generate_terrain", &json!({ "name": "Hills", "height": 2.0 }), &tmp).unwrap();
+    ops::execute_tool("winter_create_scene", &json!({ "name": "level_2", "template": "2d-arcade" }), &tmp).unwrap();
+    ops::execute_tool("winter_switch_scene", &json!({ "name": "level_2" }), &tmp).unwrap();
+    let scenes = ops::execute_tool("winter_list_scenes", &json!({}), &tmp).unwrap();
+    assert!(scenes.text.contains("level_2"));
+
+    let exp = ops::execute_tool("winter_export_web", &json!({ "out": "dist/index.html" }), &tmp).unwrap();
+    assert!(exp.text.contains("web-html5"));
+    let html = std::fs::read_to_string(tmp.join("dist").join("index.html")).unwrap();
+    assert!(html.contains("<!doctype html>"));
+    assert!(html.contains("Winter Engine"));
+
+    let _ = std::fs::remove_dir_all(&tmp);
 }
 
 #[test]

@@ -1,5 +1,6 @@
 //! Winter Engine — minimalist AI-native 2D & 3D game engine in pure Rust.
 pub mod connect;
+pub mod export;
 pub mod ipc;
 pub mod math;
 pub mod mcp;

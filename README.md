@@ -21,11 +21,12 @@
   - **Antigravity** (`~/.gemini/config/mcp_config.json`)
   - **VS Code / GitHub Copilot** (`User/mcp.json` / `.vscode/mcp.json`)
   - **Windsurf**, **Devin Desktop**, **Zed**, **OpenCode**, **Cline**, **Roo Code**, **Kilo Code**, **Claude Desktop**, **Gemini CLI**, **Goose**, **Kiro**, **Trae**, **Warp**
-- **Upgraded Pure-Rust 2D & 3D Engine:**
-  - **3D Rendering:** Smooth per-vertex normals, directional shadow map with soft PCF shadows, procedural materials (`solid`, `checker`, `grid`, `stripes`, `frost`), Fresnel rim lighting, emissive bloom glow, atmospheric sky/sun disc, and hierarchical parent/child transforms.
+- **Pure-Rust 2D & 3D Game Engine:**
+  - **3D Rendering:** Near-plane triangle clipping, ACES filmic tone mapping, smooth per-vertex normals, 512×512 9-tap soft PCF directional shadow map, 14 procedural/OBJ meshes (`Box`, `Sphere`, `Plane`, `Cylinder`, `Capsule`, `Cone`, `Torus`, `Wedge`, `Arch`, `Stairs`, `Tree`, `Rock`, `Terrain` heightmap, `CustomObj`), procedural material patterns (`Solid`, `Checker`, `Grid`, `Stripes`, `Frost`), Fresnel rim lighting, emissive bloom, starfield sky, and full parent/child transforms.
   - **2D Rendering:** Soft drop shadows, rounded rects, antialiased circles, emissive glow, and crisp `ab_glyph` typography.
-  - **Physics & WinterScript (`.ws`):** AABB collision callbacks, raycasting (`raycast`), simulated particle bursts (`emit_particles`), smooth camera follow & screen shake (`cam_follow`, `shake`), and procedural WAV SFX (`jump`, `coin`, `laser`, `hit`, `win`, `frost`).
-- **Minimalist Winter Studio UI:** Airy dark-obsidian & frost-cyan interface with floating glass viewport controls, interactive click-to-select ray-picking, XYZ gizmos, hierarchical scene outliner, card-based inspector, and 1-click **⚡ Agents** connector modal.
+  - **Physics & WinterScript 2.0 (`.ws`):** Grounded detection (`is_on_floor`), static & dynamic-dynamic collisions, terrain height collisions, spatial queries (`raycast`, `overlap_sphere`, `find_by_tag`, `nearest_with_tag`), dicts/lists/`for x in list`, `@export` inspector variables, simulated particle bursts (`emit_particles`), smooth camera follow & screen shake (`cam_follow`, `shake`), multi-scene switching (`load_scene`), and procedural WAV SFX.
+  - **Standalone HTML5 Web Export:** 1-click **Export Web** (or `winter export --out dist/index.html` / `winter_export_web`) produces a zero-dependency single-file playable browser game.
+- **Professional Minimalist Winter Studio UI:** Crisp custom vector icons (`egui::Painter`, zero emojis), recessed segmented controls, colored X/Y/Z axis scrubbers, viewport-anchored floating toolbars (`Q/W/E/R` gizmos, `Shift+Drag` transforms, `F` focus, `Ctrl+Z/Y` undo/redo, `Ctrl+K` command palette), zero-jump scene outliner, tabbed bottom drawer (`Prefabs & Audio`, `Console`, `Scenes`, `Agent Feed`), and 1-click **Agents** connector modal.
 
 ---
 

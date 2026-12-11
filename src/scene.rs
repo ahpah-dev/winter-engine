@@ -1,4 +1,4 @@
-//! Unified 2D & 3D scene graph, materials, hierarchical transforms, and project schema (`winter.toml`).
+//! Unified 2D & 3D scene graph, multi-scene projects, procedural geometry, OBJ import, and `winter.toml` schema.
 use crate::math::{parse_color, parse_vec3, Color, Mat4, Vec3};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -70,7 +70,7 @@ impl NodeKind {
     pub fn from_str_flex(s: &str) -> Option<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
             "node3d" | "node_3d" => Some(Self::Node3D),
-            "mesh3d" | "mesh_3d" | "meshinstance3d" | "box" | "sphere" => Some(Self::Mesh3D),
+            "mesh3d" | "mesh_3d" | "meshinstance3d" | "box" | "sphere" | "terrain" => Some(Self::Mesh3D),
             "light3d" | "light_3d" | "directionallight3d" | "omnilight3d" | "light" => Some(Self::Light3D),
             "camera3d" | "camera_3d" | "cam3d" => Some(Self::Camera3D),
             "node2d" | "node_2d" => Some(Self::Node2D),
@@ -120,6 +120,13 @@ pub enum MeshShape {
     Capsule,
     Cone,
     Torus,
+    Wedge,
+    Arch,
+    Stairs,
+    Tree,
+    Rock,
+    Terrain,
+    CustomObj,
 }
 
 impl Default for MeshShape {
@@ -129,7 +136,7 @@ impl Default for MeshShape {
 }
 
 impl MeshShape {
-    pub const ALL: [MeshShape; 7] = [
+    pub const ALL: [MeshShape; 13] = [
         Self::Box,
         Self::Sphere,
         Self::Plane,
@@ -137,6 +144,12 @@ impl MeshShape {
         Self::Capsule,
         Self::Cone,
         Self::Torus,
+        Self::Wedge,
+        Self::Arch,
+        Self::Stairs,
+        Self::Tree,
+        Self::Rock,
+        Self::Terrain,
     ];
 
     pub fn from_str_flex(s: &str) -> Option<Self> {
@@ -148,6 +161,13 @@ impl MeshShape {
             "capsule" | "capsulemesh" => Some(Self::Capsule),
             "cone" | "conemesh" | "pyramid" => Some(Self::Cone),
             "torus" | "torusmesh" | "ring" => Some(Self::Torus),
+            "wedge" | "ramp" | "slope" => Some(Self::Wedge),
+            "arch" | "gate" => Some(Self::Arch),
+            "stairs" | "steps" => Some(Self::Stairs),
+            "tree" | "pine" => Some(Self::Tree),
+            "rock" | "boulder" => Some(Self::Rock),
+            "terrain" | "heightmap" => Some(Self::Terrain),
+            "obj" | "custom" | "custom_obj" => Some(Self::CustomObj),
             _ => None,
         }
     }
@@ -223,7 +243,7 @@ impl Default for PhysicsConfig {
             is_static: false,
             gravity_scale: 1.0,
             mass: 1.0,
-            restitution: 0.1,
+            restitution: 0.12,
             friction: 0.85,
             velocity: Vec3::ZERO,
             collider_size: Vec3::ONE,
@@ -263,8 +283,13 @@ pub struct SceneNode {
     pub zoom_2d: f32,
     pub particle_rate: f32,
     pub particle_speed: f32,
+    pub terrain_seed: u64,
+    pub terrain_height: f32,
+    pub terrain_subdiv: u32,
+    pub obj_data: Option<String>,
     pub sfx_preset: String,
     pub script: Option<String>,
+    pub script_vars: BTreeMap<String, f64>,
     pub tags: Vec<String>,
     pub physics: PhysicsConfig,
     pub meta: BTreeMap<String, String>,
@@ -302,8 +327,13 @@ impl Default for SceneNode {
             zoom_2d: 1.0,
             particle_rate: 16.0,
             particle_speed: 1.6,
+            terrain_seed: 42,
+            terrain_height: 2.2,
+            terrain_subdiv: 18,
+            obj_data: None,
             sfx_preset: "coin".into(),
             script: None,
+            script_vars: BTreeMap::new(),
             tags: Vec::new(),
             physics: PhysicsConfig::default(),
             meta: BTreeMap::new(),
@@ -351,73 +381,42 @@ impl SceneNode {
     }
 
     pub fn set_prop(&mut self, prop: &str, value: &Value) -> Result<(), String> {
+        if let Some(var_name) = prop.strip_prefix("var.") {
+            let n = value.as_f64().ok_or("script var must be numeric")?;
+            self.script_vars.insert(var_name.to_string(), n);
+            return Ok(());
+        }
         match prop {
-            "name" => {
-                self.name = value.as_str().ok_or("name must be string")?.to_string();
-            }
-            "parent" => {
-                self.parent = value.as_str().map(|s| s.to_string()).filter(|s| !s.is_empty());
-            }
+            "name" => self.name = value.as_str().ok_or("name must be string")?.to_string(),
+            "parent" => self.parent = value.as_str().map(|s| s.to_string()).filter(|s| !s.is_empty()),
             "kind" => {
                 let s = value.as_str().ok_or("kind must be string")?;
                 self.kind = NodeKind::from_str_flex(s).ok_or_else(|| format!("unknown node kind: {s}"))?;
             }
-            "visible" => {
-                self.visible = value.as_bool().ok_or("visible must be bool")?;
-            }
-            "locked" => {
-                self.locked = value.as_bool().ok_or("locked must be bool")?;
-            }
-            "position" | "pos" => {
-                self.position = parse_vec3(value).ok_or("invalid Vector3 for position")?;
-            }
-            "rotation" | "rot" => {
-                self.rotation = parse_vec3(value).ok_or("invalid Vector3 for rotation")?;
-            }
-            "scale" => {
-                self.scale = parse_vec3(value).ok_or("invalid Vector3 for scale")?;
-            }
+            "visible" => self.visible = value.as_bool().ok_or("visible must be bool")?,
+            "locked" => self.locked = value.as_bool().ok_or("locked must be bool")?,
+            "position" | "pos" => self.position = parse_vec3(value).ok_or("invalid Vector3 for position")?,
+            "rotation" | "rot" => self.rotation = parse_vec3(value).ok_or("invalid Vector3 for rotation")?,
+            "scale" => self.scale = parse_vec3(value).ok_or("invalid Vector3 for scale")?,
             "mesh" | "shape" => {
                 let s = value.as_str().ok_or("mesh must be string")?;
                 self.mesh = MeshShape::from_str_flex(s).ok_or_else(|| format!("unknown mesh shape: {s}"))?;
             }
-            "color" | "albedo" => {
-                self.color = parse_color(value).ok_or("invalid color")?;
-            }
-            "secondary_color" => {
-                self.secondary_color = Some(parse_color(value).ok_or("invalid secondary_color")?);
-            }
+            "color" | "albedo" => self.color = parse_color(value).ok_or("invalid color")?,
+            "secondary_color" => self.secondary_color = Some(parse_color(value).ok_or("invalid secondary_color")?),
             "pattern" => {
                 let s = value.as_str().ok_or("pattern must be string")?;
                 self.pattern = MaterialPattern::from_str_flex(s).ok_or_else(|| format!("unknown pattern: {s}"))?;
             }
-            "cast_shadow" => {
-                self.cast_shadow = value.as_bool().ok_or("cast_shadow must be bool")?;
-            }
-            "emissive" => {
-                self.emissive = value.as_f64().ok_or("emissive must be number")? as f32;
-            }
-            "metallic" => {
-                self.metallic = value.as_f64().ok_or("metallic must be number")? as f32;
-            }
-            "roughness" => {
-                self.roughness = value.as_f64().ok_or("roughness must be number")? as f32;
-            }
-            "wireframe" => {
-                self.wireframe = value.as_bool().ok_or("wireframe must be bool")?;
-            }
-            "unlit" => {
-                self.unlit = value.as_bool().ok_or("unlit must be bool")?;
-            }
-            "text" => {
-                self.text = value.as_str().ok_or("text must be string")?.to_string();
-            }
-            "font_size" => {
-                self.font_size = value.as_f64().ok_or("font_size must be number")? as f32;
-            }
-            "corner_radius" => {
-                self.corner_radius = value.as_f64().ok_or("corner_radius must be number")? as f32;
-            }
+            "cast_shadow" => self.cast_shadow = value.as_bool().ok_or("cast_shadow must be bool")?,
+            "emissive" => self.emissive = value.as_f64().ok_or("emissive must be number")? as f32,
+            "metallic" => self.metallic = value.as_f64().ok_or("metallic must be number")? as f32,
+            "roughness" => self.roughness = value.as_f64().ok_or("roughness must be number")? as f32,
+            "wireframe" => self.wireframe = value.as_bool().ok_or("wireframe must be bool")?,
+            "unlit" => self.unlit = value.as_bool().ok_or("unlit must be bool")?,
+            "text" => self.text = value.as_str().ok_or("text must be string")?.to_string(),
+            "font_size" => self.font_size = value.as_f64().ok_or("font_size must be number")? as f32,
+            "corner_radius" => self.corner_radius = value.as_f64().ok_or("corner_radius must be number")? as f32,
             "light_kind" => {
                 let s = value.as_str().ok_or("light_kind must be string")?;
                 self.light_kind = match s.to_ascii_lowercase().as_str() {
@@ -425,48 +424,24 @@ impl SceneNode {
                     _ => LightKind::Directional,
                 };
             }
-            "light_intensity" | "intensity" => {
-                self.light_intensity = value.as_f64().ok_or("light_intensity must be number")? as f32;
-            }
-            "light_range" | "range" => {
-                self.light_range = value.as_f64().ok_or("light_range must be number")? as f32;
-            }
-            "fov" | "fov_deg" => {
-                self.fov_deg = value.as_f64().ok_or("fov_deg must be number")? as f32;
-            }
-            "zoom" | "zoom_2d" => {
-                self.zoom_2d = value.as_f64().ok_or("zoom_2d must be number")? as f32;
-            }
-            "particle_rate" => {
-                self.particle_rate = value.as_f64().ok_or("particle_rate must be number")? as f32;
-            }
-            "particle_speed" => {
-                self.particle_speed = value.as_f64().ok_or("particle_speed must be number")? as f32;
-            }
-            "script" => {
-                self.script = value.as_str().map(|s| s.to_string()).filter(|s| !s.is_empty());
-            }
-            "sfx_preset" => {
-                self.sfx_preset = value.as_str().ok_or("sfx_preset must be string")?.to_string();
-            }
-            "physics.enabled" => {
-                self.physics.enabled = value.as_bool().ok_or("physics.enabled must be bool")?;
-            }
-            "physics.is_static" => {
-                self.physics.is_static = value.as_bool().ok_or("physics.is_static must be bool")?;
-            }
-            "physics.gravity_scale" => {
-                self.physics.gravity_scale = value.as_f64().ok_or("physics.gravity_scale must be number")? as f32;
-            }
-            "physics.restitution" => {
-                self.physics.restitution = value.as_f64().ok_or("physics.restitution must be number")? as f32;
-            }
-            "physics.velocity" => {
-                self.physics.velocity = parse_vec3(value).ok_or("invalid Vector3 for velocity")?;
-            }
-            "physics.collider_size" => {
-                self.physics.collider_size = parse_vec3(value).ok_or("invalid Vector3 for collider_size")?;
-            }
+            "light_intensity" | "intensity" => self.light_intensity = value.as_f64().ok_or("light_intensity must be number")? as f32,
+            "light_range" | "range" => self.light_range = value.as_f64().ok_or("light_range must be number")? as f32,
+            "fov" | "fov_deg" => self.fov_deg = value.as_f64().ok_or("fov_deg must be number")? as f32,
+            "zoom" | "zoom_2d" => self.zoom_2d = value.as_f64().ok_or("zoom_2d must be number")? as f32,
+            "particle_rate" => self.particle_rate = value.as_f64().ok_or("particle_rate must be number")? as f32,
+            "particle_speed" => self.particle_speed = value.as_f64().ok_or("particle_speed must be number")? as f32,
+            "terrain_seed" => self.terrain_seed = value.as_u64().ok_or("terrain_seed must be uint")?,
+            "terrain_height" => self.terrain_height = value.as_f64().ok_or("terrain_height must be number")? as f32,
+            "terrain_subdiv" => self.terrain_subdiv = value.as_u64().ok_or("terrain_subdiv must be uint")?.clamp(6, 42) as u32,
+            "script" => self.script = value.as_str().map(|s| s.to_string()).filter(|s| !s.is_empty()),
+            "sfx_preset" => self.sfx_preset = value.as_str().ok_or("sfx_preset must be string")?.to_string(),
+            "physics.enabled" => self.physics.enabled = value.as_bool().ok_or("physics.enabled must be bool")?,
+            "physics.is_static" => self.physics.is_static = value.as_bool().ok_or("physics.is_static must be bool")?,
+            "physics.gravity_scale" => self.physics.gravity_scale = value.as_f64().ok_or("physics.gravity_scale must be number")? as f32,
+            "physics.mass" => self.physics.mass = value.as_f64().ok_or("physics.mass must be number")? as f32,
+            "physics.restitution" => self.physics.restitution = value.as_f64().ok_or("physics.restitution must be number")? as f32,
+            "physics.velocity" => self.physics.velocity = parse_vec3(value).ok_or("invalid Vector3 for velocity")?,
+            "physics.collider_size" => self.physics.collider_size = parse_vec3(value).ok_or("invalid Vector3 for collider_size")?,
             "tags" => {
                 let arr = value.as_array().ok_or("tags must be array of strings")?;
                 self.tags = arr.iter().filter_map(|x| x.as_str().map(str::to_string)).collect();
@@ -490,6 +465,8 @@ pub struct WorldSettings {
     pub fog_density: f32,
     pub shadows_enabled: bool,
     pub bloom_enabled: bool,
+    pub aces_tonemap: bool,
+    pub show_stars: bool,
     pub show_grid: bool,
     pub gravity: f32,
     pub floor_y: Option<f32>,
@@ -500,19 +477,21 @@ pub struct WorldSettings {
 impl Default for WorldSettings {
     fn default() -> Self {
         Self {
-            sky_top: Color::rgba(0.03, 0.06, 0.12, 1.0),
-            sky_bottom: Color::rgba(0.11, 0.19, 0.31, 1.0),
+            sky_top: Color::rgba(0.03, 0.05, 0.11, 1.0),
+            sky_bottom: Color::rgba(0.11, 0.19, 0.32, 1.0),
             ambient_color: Color::rgba(0.62, 0.80, 1.0, 1.0),
-            ambient_strength: 0.30,
+            ambient_strength: 0.32,
             fog_color: Color::rgba(0.10, 0.17, 0.28, 1.0),
-            fog_density: 0.012,
+            fog_density: 0.011,
             shadows_enabled: true,
             bloom_enabled: true,
+            aces_tonemap: true,
+            show_stars: true,
             show_grid: true,
             gravity: -22.0,
             floor_y: Some(0.0),
-            width: 960,
-            height: 540,
+            width: 1024,
+            height: 576,
         }
     }
 }
@@ -523,8 +502,11 @@ pub struct Project {
     pub name: String,
     pub version: String,
     pub mode: DimensionMode,
+    pub active_scene: String,
     pub world: WorldSettings,
     pub nodes: Vec<SceneNode>,
+    #[serde(default)]
+    pub extra_scenes: BTreeMap<String, Vec<SceneNode>>,
     #[serde(default)]
     pub scripts: BTreeMap<String, String>,
 }
@@ -533,10 +515,12 @@ impl Default for Project {
     fn default() -> Self {
         Self {
             name: "winter-game".into(),
-            version: "0.2.0".into(),
+            version: "0.3.0".into(),
             mode: DimensionMode::Mode3D,
+            active_scene: "main".into(),
             world: WorldSettings::default(),
             nodes: Vec::new(),
+            extra_scenes: BTreeMap::new(),
             scripts: BTreeMap::new(),
         }
     }
@@ -589,6 +573,40 @@ impl Project {
         Ok(())
     }
 
+    pub fn list_scenes(&self) -> Vec<String> {
+        let mut names = vec![self.active_scene.clone()];
+        for k in self.extra_scenes.keys() {
+            if k != &self.active_scene {
+                names.push(k.clone());
+            }
+        }
+        names
+    }
+
+    pub fn create_scene(&mut self, name: &str, nodes: Vec<SceneNode>) -> Result<(), String> {
+        let key = slugify(name);
+        if key == self.active_scene || self.extra_scenes.contains_key(&key) {
+            return Err(format!("scene `{key}` already exists"));
+        }
+        self.extra_scenes.insert(key, nodes);
+        Ok(())
+    }
+
+    pub fn switch_scene(&mut self, name: &str) -> Result<(), String> {
+        let key = slugify(name);
+        if key == self.active_scene {
+            return Ok(());
+        }
+        let next_nodes = self
+            .extra_scenes
+            .remove(&key)
+            .ok_or_else(|| format!("scene `{key}` not found"))?;
+        let prev_name = std::mem::replace(&mut self.active_scene, key);
+        let prev_nodes = std::mem::replace(&mut self.nodes, next_nodes);
+        self.extra_scenes.insert(prev_name, prev_nodes);
+        Ok(())
+    }
+
     pub fn find_node(&self, id_or_name: &str) -> Option<&SceneNode> {
         self.nodes
             .iter()
@@ -606,7 +624,25 @@ impl Project {
         None
     }
 
-    /// Compute full hierarchical world transform matrix (including parent chain, cycle-safe).
+    pub fn duplicate_node(&mut self, id_or_name: &str) -> Result<SceneNode, String> {
+        let orig = self
+            .find_node(id_or_name)
+            .cloned()
+            .ok_or_else(|| format!("node `{id_or_name}` not found"))?;
+        let mut copy = orig.clone();
+        let new_name = format!("{} Copy", orig.name);
+        copy.id = self.unique_id(&orig.id);
+        copy.name = new_name;
+        if copy.kind.is_2d() {
+            copy.position.x += 28.0;
+            copy.position.y += 28.0;
+        } else {
+            copy.position.x += 1.2;
+        }
+        self.nodes.push(copy.clone());
+        Ok(copy)
+    }
+
     pub fn world_matrix(&self, id: &str) -> Mat4 {
         let mut chain = Vec::new();
         let mut visited = HashSet::new();
@@ -629,7 +665,6 @@ impl Project {
         mat
     }
 
-    /// Compute world-space position (ignoring scale of self, inheriting parent TRS).
     pub fn world_position(&self, id: &str) -> Vec3 {
         let Some(node) = self.find_node(id) else {
             return Vec3::ZERO;
@@ -641,7 +676,6 @@ impl Project {
         }
     }
 
-    /// Check effective visibility across parent chain.
     pub fn is_effectively_visible(&self, id: &str) -> bool {
         let mut visited = HashSet::new();
         let mut cur = Some(id.to_string());
@@ -673,6 +707,53 @@ impl Project {
         }
         format!("{slug}_x")
     }
+}
+
+/// Deterministic smooth terrain height query for both rendering and physics.
+pub fn sample_terrain_height(x: f32, z: f32, seed: u64, amp: f32) -> f32 {
+    let sx = (seed % 997) as f32 * 0.13;
+    let sz = ((seed / 997) % 991) as f32 * 0.17;
+    let h1 = ((x * 0.35 + sx).sin() * (z * 0.35 + sz).cos()) * 0.55;
+    let h2 = ((x * 0.85 - sz).cos() * (z * 0.75 + sx).sin()) * 0.28;
+    let h3 = ((x * 1.7 + z * 1.3 + sx).sin()) * 0.12;
+    (h1 + h2 + h3) * amp
+}
+
+/// Minimal pure-Rust Wavefront `.obj` parser (vertices + triangulated faces).
+pub fn parse_obj_triangles(src: &str) -> Vec<[Vec3; 3]> {
+    let mut verts = Vec::new();
+    let mut tris = Vec::new();
+    for line in src.lines() {
+        let t = line.trim();
+        if let Some(rest) = t.strip_prefix("v ") {
+            let nums: Vec<f32> = rest.split_whitespace().filter_map(|p| p.parse().ok()).collect();
+            if nums.len() >= 3 {
+                verts.push(Vec3::new(nums[0], nums[1], nums[2]));
+            }
+        } else if let Some(rest) = t.strip_prefix("f ") {
+            let idxs: Vec<usize> = rest
+                .split_whitespace()
+                .filter_map(|tok| tok.split('/').next()?.parse::<isize>().ok())
+                .filter_map(|i| {
+                    if i > 0 {
+                        Some((i - 1) as usize)
+                    } else if i < 0 {
+                        verts.len().checked_sub((-i) as usize)
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            if idxs.len() >= 3 {
+                for k in 1..(idxs.len() - 1) {
+                    if let (Some(&a), Some(&b), Some(&c)) = (verts.get(idxs[0]), verts.get(idxs[k]), verts.get(idxs[k + 1])) {
+                        tris.push([a, b, c]);
+                    }
+                }
+            }
+        }
+    }
+    tris
 }
 
 pub fn slugify(s: &str) -> String {

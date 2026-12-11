@@ -1,6 +1,6 @@
-//! WinterScript (.ws) — minimalist pure-Rust scripting language & VM for 2D/3D gameplay.
+//! WinterScript 2.0 (.ws) — pure-Rust scripting language with dicts, lists, for-in, @export vars, and diagnostics.
 use crate::math::{Color, Vec3};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct ScriptDiagnostic {
@@ -18,6 +18,7 @@ pub enum Val {
     Vec3(Vec3),
     Color(Color),
     List(Vec<Val>),
+    Map(BTreeMap<String, Val>),
 }
 
 impl Val {
@@ -36,6 +37,7 @@ impl Val {
             Val::Num(n) => *n != 0.0,
             Val::Str(s) => !s.is_empty(),
             Val::List(l) => !l.is_empty(),
+            Val::Map(m) => !m.is_empty(),
             _ => true,
         }
     }
@@ -70,8 +72,33 @@ impl Val {
                 let parts: Vec<String> = l.iter().map(Val::display_str).collect();
                 format!("[{}]", parts.join(", "))
             }
+            Val::Map(m) => {
+                let parts: Vec<String> = m.iter().map(|(k, v)| format!("{k}: {}", v.display_str())).collect();
+                format!("{{{}}}", parts.join(", "))
+            }
         }
     }
+}
+
+/// Extract `@export name = number` declarations for Studio Inspector sliders.
+pub fn extract_exports(src: &str) -> Vec<(String, f64)> {
+    let mut out = Vec::new();
+    for line in src.lines() {
+        let t = line.trim();
+        if let Some(rest) = t.strip_prefix("@export") {
+            let rest = rest.trim().trim_start_matches("let ").trim_start_matches("var ").trim();
+            if let Some((lhs, rhs)) = rest.split_once('=') {
+                let name = lhs.trim();
+                let val_str = rhs.split("//").next().unwrap_or("").trim().trim_end_matches(';');
+                if !name.is_empty() {
+                    if let Ok(v) = val_str.parse::<f64>() {
+                        out.push((name.to_string(), v));
+                    }
+                }
+            }
+        }
+    }
+    out
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -79,6 +106,7 @@ enum TokKind {
     Ident(String),
     Num(f64),
     Str(String),
+    Export,
     Let,
     Fn,
     If,
@@ -101,6 +129,7 @@ enum TokKind {
     LBracket,
     RBracket,
     Comma,
+    Colon,
     Dot,
     DotDot,
     Semi,
@@ -118,6 +147,8 @@ enum TokKind {
     Percent,
     PlusEq,
     MinusEq,
+    StarEq,
+    SlashEq,
     Bang,
     Eof,
 }
@@ -149,7 +180,6 @@ fn lex(src: &str) -> Result<Vec<Tok>, ScriptDiagnostic> {
             col += 1;
             continue;
         }
-        // Comments: // or #
         if (ch == '/' && i + 1 < chars.len() && chars[i + 1] == '/') || ch == '#' {
             while i < chars.len() && chars[i] != '\n' {
                 i += 1;
@@ -157,6 +187,21 @@ fn lex(src: &str) -> Result<Vec<Tok>, ScriptDiagnostic> {
             continue;
         }
         let start_col = col;
+        if ch == '@' {
+            i += 1;
+            col += 1;
+            let start = i;
+            while i < chars.len() && (chars[i].is_ascii_alphanumeric() || chars[i] == '_') {
+                i += 1;
+                col += 1;
+            }
+            let kw: String = chars[start..i].iter().collect();
+            if kw == "export" {
+                out.push(Tok { kind: TokKind::Export, line, col: start_col });
+                continue;
+            }
+            return Err(ScriptDiagnostic { line, col: start_col, message: format!("unknown directive `@{kw}`") });
+        }
         if ch == '"' || ch == '\'' {
             let quote = ch;
             i += 1;
@@ -264,6 +309,8 @@ fn lex(src: &str) -> Result<Vec<Tok>, ScriptDiagnostic> {
             Some(('>', '=')) => { i += 2; col += 2; TokKind::Ge }
             Some(('+', '=')) => { i += 2; col += 2; TokKind::PlusEq }
             Some(('-', '=')) => { i += 2; col += 2; TokKind::MinusEq }
+            Some(('*', '=')) => { i += 2; col += 2; TokKind::StarEq }
+            Some(('/', '=')) => { i += 2; col += 2; TokKind::SlashEq }
             Some(('&', '&')) => { i += 2; col += 2; TokKind::And }
             Some(('|', '|')) => { i += 2; col += 2; TokKind::Or }
             Some(('.', '.')) => { i += 2; col += 2; TokKind::DotDot }
@@ -278,6 +325,7 @@ fn lex(src: &str) -> Result<Vec<Tok>, ScriptDiagnostic> {
                     '[' => TokKind::LBracket,
                     ']' => TokKind::RBracket,
                     ',' => TokKind::Comma,
+                    ':' => TokKind::Colon,
                     '.' => TokKind::Dot,
                     ';' => TokKind::Semi,
                     '=' => TokKind::Eq,
@@ -310,6 +358,7 @@ pub enum Expr {
     Lit(Val),
     Var(String),
     List(Vec<Expr>),
+    Map(Vec<(String, Expr)>),
     Field(Box<Expr>, String),
     Index(Box<Expr>, Box<Expr>),
     Unary(UnaryOp, Box<Expr>),
@@ -344,13 +393,13 @@ pub enum BinOp {
 pub enum Stmt {
     Let(String, Expr),
     Assign(String, Expr),
-    AddAssign(String, Expr),
-    SubAssign(String, Expr),
+    OpAssign(String, BinOp, Expr),
     FieldAssign(String, String, Expr),
     Expr(Expr),
     If(Expr, Vec<Stmt>, Vec<Stmt>),
     While(Expr, Vec<Stmt>),
     ForRange(String, Expr, Expr, Vec<Stmt>),
+    ForEach(String, Expr, Vec<Stmt>),
     Return(Option<Expr>),
     Break,
     Continue,
@@ -412,7 +461,19 @@ impl Parser {
         let mut prog = Program::default();
         self.skip_semis();
         while self.peek().kind != TokKind::Eof {
-            if self.peek().kind == TokKind::Fn {
+            if self.peek().kind == TokKind::Export {
+                self.next();
+                if self.peek().kind == TokKind::Let {
+                    self.next();
+                }
+                let name = match self.next().kind {
+                    TokKind::Ident(s) => s,
+                    _ => return self.err("expected variable name after `@export`"),
+                };
+                self.expect(&TokKind::Eq, "`=`")?;
+                let expr = self.parse_expr()?;
+                prog.globals.push((name, expr));
+            } else if self.peek().kind == TokKind::Fn {
                 let f = self.parse_fn()?;
                 prog.functions.insert(f.name.clone(), f);
             } else if self.peek().kind == TokKind::Let {
@@ -510,10 +571,15 @@ impl Parser {
                 };
                 self.expect(&TokKind::In, "`in`")?;
                 let start = self.parse_expr()?;
-                self.expect(&TokKind::DotDot, "`..`")?;
-                let end = self.parse_expr()?;
-                let body = self.parse_block()?;
-                Ok(Stmt::ForRange(var, start, end, body))
+                if self.peek().kind == TokKind::DotDot {
+                    self.next();
+                    let end = self.parse_expr()?;
+                    let body = self.parse_block()?;
+                    Ok(Stmt::ForRange(var, start, end, body))
+                } else {
+                    let body = self.parse_block()?;
+                    Ok(Stmt::ForEach(var, start, body))
+                }
             }
             TokKind::Return => {
                 self.next();
@@ -534,27 +600,38 @@ impl Parser {
             TokKind::Ident(_) => {
                 let saved = self.pos;
                 if let TokKind::Ident(name) = self.next().kind {
-                    if self.peek().kind == TokKind::Dot {
-                        self.next();
-                        if let TokKind::Ident(field) = self.next().kind {
-                            if self.peek().kind == TokKind::Eq {
-                                self.next();
-                                let rhs = self.parse_expr()?;
-                                return Ok(Stmt::FieldAssign(name, field, rhs));
+                    match self.peek().kind {
+                        TokKind::Dot => {
+                            self.next();
+                            if let TokKind::Ident(field) = self.next().kind {
+                                if self.peek().kind == TokKind::Eq {
+                                    self.next();
+                                    let rhs = self.parse_expr()?;
+                                    return Ok(Stmt::FieldAssign(name, field, rhs));
+                                }
                             }
                         }
-                    } else if self.peek().kind == TokKind::Eq {
-                        self.next();
-                        let rhs = self.parse_expr()?;
-                        return Ok(Stmt::Assign(name, rhs));
-                    } else if self.peek().kind == TokKind::PlusEq {
-                        self.next();
-                        let rhs = self.parse_expr()?;
-                        return Ok(Stmt::AddAssign(name, rhs));
-                    } else if self.peek().kind == TokKind::MinusEq {
-                        self.next();
-                        let rhs = self.parse_expr()?;
-                        return Ok(Stmt::SubAssign(name, rhs));
+                        TokKind::Eq => {
+                            self.next();
+                            return Ok(Stmt::Assign(name, self.parse_expr()?));
+                        }
+                        TokKind::PlusEq => {
+                            self.next();
+                            return Ok(Stmt::OpAssign(name, BinOp::Add, self.parse_expr()?));
+                        }
+                        TokKind::MinusEq => {
+                            self.next();
+                            return Ok(Stmt::OpAssign(name, BinOp::Sub, self.parse_expr()?));
+                        }
+                        TokKind::StarEq => {
+                            self.next();
+                            return Ok(Stmt::OpAssign(name, BinOp::Mul, self.parse_expr()?));
+                        }
+                        TokKind::SlashEq => {
+                            self.next();
+                            return Ok(Stmt::OpAssign(name, BinOp::Div, self.parse_expr()?));
+                        }
+                        _ => {}
                     }
                 }
                 self.pos = saved;
@@ -713,6 +790,25 @@ impl Parser {
                 self.expect(&TokKind::RBracket, "`]`")?;
                 Ok(Expr::List(items))
             }
+            TokKind::LBrace => {
+                let mut pairs = Vec::new();
+                while self.peek().kind != TokKind::RBrace {
+                    let key = match self.next().kind {
+                        TokKind::Ident(s) | TokKind::Str(s) => s,
+                        _ => return self.err("expected dictionary key"),
+                    };
+                    self.expect(&TokKind::Colon, "`:`")?;
+                    let val = self.parse_expr()?;
+                    pairs.push((key, val));
+                    if self.peek().kind == TokKind::Comma {
+                        self.next();
+                    } else {
+                        break;
+                    }
+                }
+                self.expect(&TokKind::RBrace, "`}`")?;
+                Ok(Expr::Map(pairs))
+            }
             TokKind::Ident(name) => {
                 if self.peek().kind == TokKind::LParen {
                     self.next();
@@ -768,11 +864,19 @@ enum Flow {
     Continue,
 }
 
-pub fn init_vm(prog: &Program, vm: &mut VmState, host: &mut dyn EngineHost) -> Result<(), String> {
+pub fn init_vm(
+    prog: &Program,
+    vm: &mut VmState,
+    overrides: &BTreeMap<String, f64>,
+    host: &mut dyn EngineHost,
+) -> Result<(), String> {
     let mut env = HashMap::new();
     for (k, expr) in &prog.globals {
         let v = eval_expr(expr, prog, vm, &mut env, host)?;
         vm.globals.insert(k.clone(), v);
+    }
+    for (k, v) in overrides {
+        vm.globals.insert(k.clone(), Val::Num(*v));
     }
     let _ = exec_stmts(&prog.top_stmts, prog, vm, &mut env, host)?;
     Ok(())
@@ -819,20 +923,10 @@ fn exec_stmts(
                     vm.globals.insert(k.clone(), v);
                 }
             }
-            Stmt::AddAssign(k, e) => {
+            Stmt::OpAssign(k, op, e) => {
                 let rhs = eval_expr(e, prog, vm, env, host)?;
                 let cur = lookup_var(k, vm, env);
-                let new_v = bin_op(BinOp::Add, cur, rhs)?;
-                if env.contains_key(k) {
-                    env.insert(k.clone(), new_v);
-                } else {
-                    vm.globals.insert(k.clone(), new_v);
-                }
-            }
-            Stmt::SubAssign(k, e) => {
-                let rhs = eval_expr(e, prog, vm, env, host)?;
-                let cur = lookup_var(k, vm, env);
-                let new_v = bin_op(BinOp::Sub, cur, rhs)?;
+                let new_v = bin_op(*op, cur, rhs)?;
                 if env.contains_key(k) {
                     env.insert(k.clone(), new_v);
                 } else {
@@ -842,18 +936,22 @@ fn exec_stmts(
             Stmt::FieldAssign(k, field, e) => {
                 let rhs = eval_expr(e, prog, vm, env, host)?;
                 let mut cur = lookup_var(k, vm, env);
-                if let Val::Vec3(ref mut v) = cur {
-                    match field.as_str() {
+                match &mut cur {
+                    Val::Vec3(v) => match field.as_str() {
                         "x" => v.x = rhs.as_num() as f32,
                         "y" => v.y = rhs.as_num() as f32,
                         "z" => v.z = rhs.as_num() as f32,
                         _ => {}
+                    },
+                    Val::Map(m) => {
+                        m.insert(field.clone(), rhs);
                     }
-                    if env.contains_key(k) {
-                        env.insert(k.clone(), cur);
-                    } else {
-                        vm.globals.insert(k.clone(), cur);
-                    }
+                    _ => {}
+                }
+                if env.contains_key(k) {
+                    env.insert(k.clone(), cur);
+                } else {
+                    vm.globals.insert(k.clone(), cur);
                 }
             }
             Stmt::Expr(e) => {
@@ -891,6 +989,22 @@ fn exec_stmts(
                         return Err("for loop exceeded 20,000 iterations".into());
                     }
                     env.insert(var.clone(), Val::Num(idx as f64));
+                    match exec_stmts(body, prog, vm, env, host)? {
+                        Flow::None | Flow::Continue => {}
+                        Flow::Break => break,
+                        Flow::Return(v) => return Ok(Flow::Return(v)),
+                    }
+                }
+            }
+            Stmt::ForEach(var, iter_expr, body) => {
+                let iter_val = eval_expr(iter_expr, prog, vm, env, host)?;
+                let items: Vec<Val> = match iter_val {
+                    Val::List(l) => l,
+                    Val::Map(m) => m.keys().cloned().map(Val::Str).collect(),
+                    _ => Vec::new(),
+                };
+                for item in items.into_iter().take(20_000) {
+                    env.insert(var.clone(), item);
                     match exec_stmts(body, prog, vm, env, host)? {
                         Flow::None | Flow::Continue => {}
                         Flow::Break => break,
@@ -936,6 +1050,13 @@ fn eval_expr(
             }
             Ok(Val::List(out))
         }
+        Expr::Map(pairs) => {
+            let mut map = BTreeMap::new();
+            for (k, e) in pairs {
+                map.insert(k.clone(), eval_expr(e, prog, vm, env, host)?);
+            }
+            Ok(Val::Map(map))
+        }
         Expr::Field(base, field) => {
             let v = eval_expr(base, prog, vm, env, host)?;
             match v {
@@ -953,6 +1074,11 @@ fn eval_expr(
                     "a" => Val::Num(c.a as f64),
                     _ => Val::Nil,
                 }),
+                Val::Map(m) => Ok(if field == "len" {
+                    Val::Num(m.len() as f64)
+                } else {
+                    m.get(field).cloned().unwrap_or(Val::Nil)
+                }),
                 Val::List(l) => Ok(if field == "len" { Val::Num(l.len() as f64) } else { Val::Nil }),
                 Val::Str(s) => Ok(if field == "len" { Val::Num(s.len() as f64) } else { Val::Nil }),
                 _ => Ok(Val::Nil),
@@ -960,9 +1086,10 @@ fn eval_expr(
         }
         Expr::Index(base, idx) => {
             let b = eval_expr(base, prog, vm, env, host)?;
-            let i = eval_expr(idx, prog, vm, env, host)?.as_num() as usize;
+            let iv = eval_expr(idx, prog, vm, env, host)?;
             match b {
-                Val::List(l) => Ok(l.get(i).cloned().unwrap_or(Val::Nil)),
+                Val::List(l) => Ok(l.get(iv.as_num() as usize).cloned().unwrap_or(Val::Nil)),
+                Val::Map(m) => Ok(m.get(&iv.display_str()).cloned().unwrap_or(Val::Nil)),
                 _ => Ok(Val::Nil),
             }
         }
@@ -1002,25 +1129,42 @@ fn eval_expr(
                 args.push(eval_expr(a, prog, vm, env, host)?);
             }
             match name.as_str() {
-            "push" => {
-                // push(list, val) -> returns new list (immutable-friendly)
-                let mut list = match args.first() {
-                    Some(Val::List(l)) => l.clone(),
-                    _ => Vec::new(),
-                };
-                if let Some(v) = args.get(1) {
-                    list.push(v.clone());
+                "push" => {
+                    let mut list = match args.first() {
+                        Some(Val::List(l)) => l.clone(),
+                        _ => Vec::new(),
+                    };
+                    if let Some(v) = args.get(1) {
+                        list.push(v.clone());
+                    }
+                    Ok(Val::List(list))
                 }
-                Ok(Val::List(list))
-            }
-            _ => {
-                if prog.functions.contains_key(name) {
-                    call_fn(prog, name, args, vm, host)
-                } else {
-                    host.call_builtin(name, args)
+                "pop" => {
+                    let mut list = match args.first() {
+                        Some(Val::List(l)) => l.clone(),
+                        _ => Vec::new(),
+                    };
+                    list.pop();
+                    Ok(Val::List(list))
+                }
+                "keys" => match args.first() {
+                    Some(Val::Map(m)) => Ok(Val::List(m.keys().cloned().map(Val::Str).collect())),
+                    _ => Ok(Val::List(Vec::new())),
+                },
+                "contains" => match (args.first(), args.get(1)) {
+                    (Some(Val::List(l)), Some(v)) => Ok(Val::Bool(l.contains(v))),
+                    (Some(Val::Map(m)), Some(k)) => Ok(Val::Bool(m.contains_key(&k.display_str()))),
+                    (Some(Val::Str(s)), Some(sub)) => Ok(Val::Bool(s.contains(&sub.display_str()))),
+                    _ => Ok(Val::Bool(false)),
+                },
+                _ => {
+                    if prog.functions.contains_key(name) {
+                        call_fn(prog, name, args, vm, host)
+                    } else {
+                        host.call_builtin(name, args)
+                    }
                 }
             }
-        }
         }
     }
 }

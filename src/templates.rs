@@ -146,6 +146,31 @@ fn build_3d_platformer(name: &str) -> (Project, String) {
     visor.cast_shadow = false;
     proj.nodes.push(visor);
 
+    // Stylized alpine pines & rocks around Frost Peak
+    for (idx, pos, sc) in [
+        (1, Vec3::new(-8.2, 1.4, -7.2), Vec3::new(2.2, 3.0, 2.2)),
+        (2, Vec3::new(8.5, 1.6, -6.5), Vec3::new(2.4, 3.4, 2.4)),
+        (3, Vec3::new(-7.4, 1.1, 3.0), Vec3::new(1.8, 2.4, 1.8)),
+        (4, Vec3::new(7.8, 1.2, 2.5), Vec3::new(2.0, 2.7, 2.0)),
+    ] {
+        let mut tree = SceneNode::new(format!("Pine_{idx}"), NodeKind::Mesh3D);
+        tree.mesh = MeshShape::Tree;
+        tree.position = pos;
+        tree.scale = sc;
+        tree.color = Color::rgba(0.18, 0.44, 0.42, 1.0);
+        proj.nodes.push(tree);
+    }
+
+    let mut ramp = SceneNode::new("IceRamp", NodeKind::Mesh3D);
+    ramp.mesh = MeshShape::Wedge;
+    ramp.position = Vec3::new(1.8, 0.5, -1.5);
+    ramp.rotation = Vec3::new(0.0, 90.0, 0.0);
+    ramp.scale = Vec3::new(1.8, 1.0, 2.2);
+    ramp.color = Color::rgba(0.42, 0.78, 0.96, 1.0);
+    ramp.physics.enabled = true;
+    ramp.physics.is_static = true;
+    proj.nodes.push(ramp);
+
     // Ambient snowfall emitter
     let mut snow_fx = SceneNode::new("Snowfall", NodeKind::Particles);
     snow_fx.position = Vec3::new(0.0, 7.5, -1.5);
@@ -157,9 +182,9 @@ fn build_3d_platformer(name: &str) -> (Project, String) {
 
     proj.scripts.insert(
         "scripts/player.ws".into(),
-        r#"// Frost Peak player controller
-let speed = 7.8
-let jump_force = 11.4
+        r#"// Frost Peak player controller (WinterScript 2.0)
+@export speed = 7.8
+@export jump_force = 11.4
 
 fn on_ready() {
     set_var("score", 0)
@@ -173,7 +198,7 @@ fn on_update(dt) {
     let vx = clamp(ix, -1, 1) * speed
     let vz = clamp(iz, -1, 1) * speed
     let vy = vel.y
-    if is_key_just_pressed("space") && abs(vy) < 0.2 {
+    if is_key_just_pressed("space") && (is_on_floor("player") || abs(vy) < 0.2) {
         vy = jump_force
         play_sfx("jump")
         emit_particles(self_pos(), color(0.85, 0.95, 1.0, 1.0), 10, 2.2)

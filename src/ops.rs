@@ -1,9 +1,10 @@
 //! Shared Summer-style operations engine powering both MCP tools and `winter tool` / `winter ops`.
+use crate::export;
 use crate::ipc::{self, IpcRequest};
-use crate::math::{parse_color, parse_vec3};
+use crate::math::{parse_color, parse_vec3, Color, Vec3};
 use crate::memory;
 use crate::physics::WorldRuntime;
-use crate::render::{encode_base64, render_project, EditorCamera, RenderOptions, RenderView};
+use crate::render::{encode_base64, render_project, EditorCamera, GizmoMode, RenderOptions, RenderView};
 use crate::scene::{DimensionMode, MeshShape, NodeKind, Project, SceneNode};
 use crate::script::{compile_script, Val};
 use crate::sfx;
@@ -26,8 +27,15 @@ pub const OPS_CATALOG: &[OpSpec] = &[
     OpSpec { slug: "winter_add_node", area: "scene", summary: "Add a 2D or 3D node (Mesh3D, Light3D, Camera3D, Rect2D, Circle2D, Text2D, etc.)" },
     OpSpec { slug: "winter_set_prop", area: "scene", summary: "Set node position, rotation, scale, color, mesh, text, physics, or script" },
     OpSpec { slug: "winter_remove_node", area: "scene", summary: "Remove a node from the scene by id or name" },
+    OpSpec { slug: "winter_duplicate_node", area: "scene", summary: "Duplicate an existing node with a slight offset" },
     OpSpec { slug: "winter_reparent_node", area: "scene", summary: "Reparent a node under another node or root" },
     OpSpec { slug: "winter_clear_scene", area: "scene", summary: "Clear all nodes from the scene" },
+    OpSpec { slug: "winter_generate_terrain", area: "scene", summary: "Add a procedural 3D heightmap terrain with snow/rock shading and physics" },
+    OpSpec { slug: "winter_import_obj", area: "scene", summary: "Import a Wavefront .obj 3D mesh file into the scene" },
+    OpSpec { slug: "winter_list_scenes", area: "project", summary: "List all scenes in a multi-scene project" },
+    OpSpec { slug: "winter_create_scene", area: "project", summary: "Create a new scene in the project" },
+    OpSpec { slug: "winter_switch_scene", area: "project", summary: "Switch the active scene" },
+    OpSpec { slug: "winter_export_web", area: "export", summary: "Export a standalone playable single-file HTML5 Web game" },
     OpSpec { slug: "winter_batch", area: "scene", summary: "Execute multiple scene/script operations atomically" },
     OpSpec { slug: "winter_write_script", area: "script", summary: "Write a WinterScript (.ws) file and return immediate compile diagnostics" },
     OpSpec { slug: "winter_read_script", area: "script", summary: "Read a WinterScript (.ws) file from the project" },
@@ -219,6 +227,91 @@ pub fn execute_tool(name: &str, args: &Value, project_dir: &Path) -> Result<Tool
             }
             let msg = save_project_live_or_disk(&proj, &dir, live, &format!("Removed `{target}`"))?;
             ToolOutput::json(json!({ "ok": true, "message": msg }))
+        }
+        "winter_duplicate_node" => {
+            let (mut proj, dir, live) = load_project_live_or_disk(project_dir)?;
+            let target = args.get("node").or_else(|| args.get("id")).and_then(|v| v.as_str()).ok_or("missing `node`")?;
+            let copy = proj.duplicate_node(target)?;
+            let msg = save_project_live_or_disk(&proj, &dir, live, &format!("Duplicated `{target}` -> `{}`", copy.id))?;
+            ToolOutput::json(json!({ "ok": true, "id": copy.id, "message": msg }))
+        }
+        "winter_generate_terrain" => {
+            let (mut proj, dir, live) = load_project_live_or_disk(project_dir)?;
+            let name = args.get("name").and_then(|v| v.as_str()).unwrap_or("AlpineTerrain");
+            let seed = args.get("seed").and_then(|v| v.as_u64()).unwrap_or(42);
+            let height = args.get("height").and_then(|v| v.as_f64()).unwrap_or(2.2) as f32;
+            let size = args.get("size").and_then(|v| v.as_f64()).unwrap_or(24.0) as f32;
+            let subdiv = args.get("subdiv").and_then(|v| v.as_u64()).unwrap_or(18).clamp(6, 36) as u32;
+            let mut node = SceneNode::new(name, NodeKind::Mesh3D);
+            node.id = proj.unique_id(name);
+            node.mesh = MeshShape::Terrain;
+            node.scale = Vec3::new(size, 1.0, size);
+            node.color = Color::SNOW;
+            node.terrain_seed = seed;
+            node.terrain_height = height;
+            node.terrain_subdiv = subdiv;
+            node.cast_shadow = false;
+            node.physics.enabled = true;
+            node.physics.is_static = true;
+            let id = node.id.clone();
+            proj.nodes.push(node);
+            let msg = save_project_live_or_disk(&proj, &dir, live, &format!("Generated terrain `{id}`"))?;
+            ToolOutput::json(json!({ "ok": true, "id": id, "message": msg }))
+        }
+        "winter_import_obj" => {
+            let (mut proj, dir, live) = load_project_live_or_disk(project_dir)?;
+            let path_s = args.get("path").and_then(|v| v.as_str()).ok_or("missing `path` to .obj file")?;
+            let full = if Path::new(path_s).is_absolute() { PathBuf::from(path_s) } else { dir.join(path_s) };
+            let obj_src = std::fs::read_to_string(&full).map_err(|e| format!("{}: {e}", full.display()))?;
+            let name = args
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or_else(|| full.file_stem().and_then(|s| s.to_str()).unwrap_or("ImportedMesh"));
+            let mut node = SceneNode::new(name, NodeKind::Mesh3D);
+            node.id = proj.unique_id(name);
+            node.mesh = MeshShape::CustomObj;
+            node.obj_data = Some(obj_src);
+            if let Some(pos) = args.get("position").and_then(parse_vec3) {
+                node.position = pos;
+            }
+            if let Some(col) = args.get("color").and_then(parse_color) {
+                node.color = col;
+            }
+            let id = node.id.clone();
+            proj.nodes.push(node);
+            let msg = save_project_live_or_disk(&proj, &dir, live, &format!("Imported OBJ `{id}`"))?;
+            ToolOutput::json(json!({ "ok": true, "id": id, "message": msg }))
+        }
+        "winter_list_scenes" => {
+            let (proj, _, _) = load_project_live_or_disk(project_dir)?;
+            ToolOutput::json(json!({ "active": proj.active_scene, "scenes": proj.list_scenes() }))
+        }
+        "winter_create_scene" => {
+            let (mut proj, dir, live) = load_project_live_or_disk(project_dir)?;
+            let name = args.get("name").and_then(|v| v.as_str()).ok_or("missing scene `name`")?;
+            let tpl = args.get("template").and_then(|v| v.as_str()).unwrap_or("blank");
+            let (tpl_proj, _) = templates::build_template(tpl, Some(name));
+            proj.create_scene(name, tpl_proj.nodes)?;
+            let msg = save_project_live_or_disk(&proj, &dir, live, &format!("Created scene `{name}`"))?;
+            ToolOutput::json(json!({ "ok": true, "scenes": proj.list_scenes(), "message": msg }))
+        }
+        "winter_switch_scene" => {
+            let (mut proj, dir, live) = load_project_live_or_disk(project_dir)?;
+            let name = args.get("name").and_then(|v| v.as_str()).ok_or("missing scene `name`")?;
+            proj.switch_scene(name)?;
+            let msg = save_project_live_or_disk(&proj, &dir, live, &format!("Switched to scene `{name}`"))?;
+            ToolOutput::json(json!({ "ok": true, "active": proj.active_scene, "message": msg }))
+        }
+        "winter_export_web" => {
+            let (proj, dir, _) = load_project_live_or_disk(project_dir)?;
+            let out = args
+                .get("out")
+                .and_then(|v| v.as_str())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| dir.join("dist").join("index.html"));
+            let full = if out.is_absolute() { out } else { dir.join(out) };
+            export::write_web_export(&proj, &full)?;
+            ToolOutput::json(json!({ "ok": true, "path": full.display().to_string(), "target": "web-html5" }))
         }
         "winter_reparent_node" => {
             let (mut proj, dir, live) = load_project_live_or_disk(project_dir)?;
@@ -449,6 +542,7 @@ pub fn execute_tool(name: &str, args: &Value, project_dir: &Path) -> Result<Tool
                     view,
                     editor_cam: EditorCamera::default(),
                     selected_id: None,
+                    gizmo_mode: GizmoMode::Move,
                     show_grid: target != "game",
                     show_gizmos: target == "viewport",
                     hud_lines: &rt.hud_lines,
@@ -687,6 +781,7 @@ fn run_verification(args: &Value, project_dir: &Path) -> Result<ToolOutput, Stri
                 view: RenderView::GameCamera,
                 editor_cam: EditorCamera::default(),
                 selected_id: None,
+                gizmo_mode: GizmoMode::Move,
                 show_grid: true,
                 show_gizmos: false,
                 hud_lines: &rt.hud_lines,
