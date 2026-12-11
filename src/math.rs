@@ -1,4 +1,4 @@
-//! Pure-Rust 2D/3D math primitives and Summer-compatible variant parsing.
+//! Pure-Rust 2D/3D math primitives, transforms, and Summer-compatible variant parsing.
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -70,6 +70,10 @@ impl Vec3 {
         Self::new(self.x - o.x, self.y - o.y, self.z - o.z)
     }
 
+    pub fn mul_comp(self, o: Self) -> Self {
+        Self::new(self.x * o.x, self.y * o.y, self.z * o.z)
+    }
+
     pub fn scale(self, s: f32) -> Self {
         Self::new(self.x * s, self.y * s, self.z * s)
     }
@@ -135,6 +139,15 @@ impl Color {
 
     pub const fn rgba(r: f32, g: f32, b: f32, a: f32) -> Self {
         Self { r, g, b, a }
+    }
+
+    pub fn lerp(self, o: Self, t: f32) -> Self {
+        Self::rgba(
+            self.r + (o.r - self.r) * t,
+            self.g + (o.g - self.g) * t,
+            self.b + (o.b - self.b) * t,
+            self.a + (o.a - self.a) * t,
+        )
     }
 
     pub fn from_u8(r: u8, g: u8, b: u8, a: u8) -> Self {
@@ -323,10 +336,14 @@ pub fn parse_vec3(v: &Value) -> Option<Vec3> {
             .trim()
             .strip_prefix("Vector3(")
             .or_else(|| s.trim().strip_prefix("vec3("))
+            .or_else(|| s.trim().strip_prefix("Vector2("))
             .and_then(|x| x.strip_suffix(')'))?;
         let parts: Vec<f32> = inner.split(',').filter_map(|p| p.trim().parse().ok()).collect();
         if parts.len() == 3 {
             return Some(Vec3::new(parts[0], parts[1], parts[2]));
+        }
+        if parts.len() == 2 {
+            return Some(Vec3::new(parts[0], parts[1], 0.0));
         }
     }
     if let Some(arr) = v.as_array() {

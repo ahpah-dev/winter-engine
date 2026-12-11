@@ -21,7 +21,11 @@
   - **Antigravity** (`~/.gemini/config/mcp_config.json`)
   - **VS Code / GitHub Copilot** (`User/mcp.json` / `.vscode/mcp.json`)
   - **Windsurf**, **Devin Desktop**, **Zed**, **OpenCode**, **Cline**, **Roo Code**, **Kilo Code**, **Claude Desktop**, **Gemini CLI**, **Goose**, **Kiro**, **Trae**, **Warp**
-- **2D & 3D Unified Scene + WinterScript (`.ws`):** Build 3D platformers/arenas, 2D arcades/top-down games, or 2D+3D hybrids with deterministic headless rendering and live Studio hot-sync over local IPC.
+- **Upgraded Pure-Rust 2D & 3D Engine:**
+  - **3D Rendering:** Smooth per-vertex normals, directional shadow map with soft PCF shadows, procedural materials (`solid`, `checker`, `grid`, `stripes`, `frost`), Fresnel rim lighting, emissive bloom glow, atmospheric sky/sun disc, and hierarchical parent/child transforms.
+  - **2D Rendering:** Soft drop shadows, rounded rects, antialiased circles, emissive glow, and crisp `ab_glyph` typography.
+  - **Physics & WinterScript (`.ws`):** AABB collision callbacks, raycasting (`raycast`), simulated particle bursts (`emit_particles`), smooth camera follow & screen shake (`cam_follow`, `shake`), and procedural WAV SFX (`jump`, `coin`, `laser`, `hit`, `win`, `frost`).
+- **Minimalist Winter Studio UI:** Airy dark-obsidian & frost-cyan interface with floating glass viewport controls, interactive click-to-select ray-picking, XYZ gizmos, hierarchical scene outliner, card-based inspector, and 1-click **⚡ Agents** connector modal.
 
 ---
 

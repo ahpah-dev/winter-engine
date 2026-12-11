@@ -1,6 +1,6 @@
-//! Deterministic 2D & 3D runtime world: physics, collisions, input, and WinterScript host.
+//! Deterministic 2D & 3D runtime world: physics, raycasting, particles, camera shake, and WinterScript host.
 use crate::math::{Color, Vec3};
-use crate::scene::{DimensionMode, NodeKind, Project, SceneNode};
+use crate::scene::{DimensionMode, MeshShape, NodeKind, Project, SceneNode};
 use crate::script::{call_fn, compile_script, init_vm, EngineHost, Program, ScriptDiagnostic, Val, VmState};
 use crate::sfx;
 use std::collections::{HashMap, HashSet};
@@ -10,6 +10,17 @@ pub struct ConsoleEntry {
     pub level: String,
     pub time: f32,
     pub message: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct ParticleInstance {
+    pub pos: Vec3,
+    pub vel: Vec3,
+    pub color: Color,
+    pub size: f32,
+    pub age: f32,
+    pub lifetime: f32,
+    pub is_2d: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -65,6 +76,9 @@ pub struct WorldRuntime {
     pub console: Vec<ConsoleEntry>,
     pub errors: Vec<String>,
     pub sfx_events: Vec<String>,
+    pub particles: Vec<ParticleInstance>,
+    pub shake_intensity: f32,
+    pub shake_time_left: f32,
     pub play_audio: bool,
     compiled: HashMap<String, Program>,
     vms: HashMap<String, VmState>,
@@ -84,6 +98,9 @@ impl WorldRuntime {
             console: Vec::new(),
             errors: Vec::new(),
             sfx_events: Vec::new(),
+            particles: Vec::new(),
+            shake_intensity: 0.0,
+            shake_time_left: 0.0,
             play_audio: false,
             compiled: HashMap::new(),
             vms: HashMap::new(),
@@ -168,10 +185,53 @@ impl WorldRuntime {
         self.log("error", msg);
     }
 
+    pub fn emit_burst(&mut self, pos: Vec3, color: Color, count: usize, speed: f32, is_2d: bool) {
+        let cap = 360usize;
+        for _ in 0..count.min(48) {
+            if self.particles.len() >= cap {
+                self.particles.remove(0);
+            }
+            let a = (self.next_rand() as f32) * std::f32::consts::TAU;
+            let b = (self.next_rand() as f32) * 2.0 - 1.0;
+            let spd = speed * (0.4 + 0.8 * self.next_rand() as f32);
+            let vel = if is_2d {
+                Vec3::new(a.cos() * spd * 45.0, a.sin() * spd * 45.0, 0.0)
+            } else {
+                Vec3::new(a.cos() * spd, b.abs() * spd * 1.4 + 0.5, a.sin() * spd)
+            };
+            let life = 0.45 + 0.45 * self.next_rand() as f32;
+            self.particles.push(ParticleInstance {
+                pos,
+                vel,
+                color,
+                size: if is_2d { 5.5 } else { 0.18 },
+                age: 0.0,
+                lifetime: life,
+                is_2d,
+            });
+        }
+    }
+
+    pub fn camera_shake_offset(&self) -> Vec3 {
+        if self.shake_time_left <= 0.0 || self.shake_intensity <= 0.001 {
+            return Vec3::ZERO;
+        }
+        let s = self.shake_intensity * (self.shake_time_left.min(0.4) / 0.4);
+        Vec3::new(
+            (self.time * 57.0).sin() * s,
+            (self.time * 73.0).cos() * s,
+            (self.time * 41.0).sin() * s * 0.5,
+        )
+    }
+
     pub fn step(&mut self, dt: f32) {
         let dt = dt.clamp(0.001, 0.05);
         self.ensure_ready();
         self.hud_lines.clear();
+
+        if self.shake_time_left > 0.0 {
+            self.shake_time_left = (self.shake_time_left - dt).max(0.0);
+        }
 
         // 1. Run on_update(dt) on scripted nodes
         let targets: Vec<(String, String)> = self
@@ -192,7 +252,35 @@ impl WorldRuntime {
             self.vms.insert(node_id, vm);
         }
 
-        // 2. Integrate physics
+        // 2. Step continuous NodeKind::Particles emitters & existing particle pool
+        let emitters: Vec<(Vec3, Color, f32, f32, bool)> = self
+            .project
+            .nodes
+            .iter()
+            .filter(|n| n.visible && n.kind == NodeKind::Particles)
+            .map(|n| {
+                let wp = self.project.world_position(&n.id);
+                (wp, n.color, n.particle_rate, n.particle_speed, self.project.mode == DimensionMode::Mode2D)
+            })
+            .collect();
+        for (pos, col, rate, spd, is_2d) in emitters {
+            let spawn_p = (rate * dt).clamp(0.0, 2.0);
+            if self.next_rand() < spawn_p as f64 {
+                self.emit_burst(pos, col, 1, spd, is_2d);
+            }
+        }
+
+        let g = self.project.world.gravity;
+        for p in &mut self.particles {
+            p.age += dt;
+            if !p.is_2d {
+                p.vel.y += g * 0.25 * dt;
+            }
+            p.pos = p.pos.add(p.vel.scale(dt));
+        }
+        self.particles.retain(|p| p.age < p.lifetime);
+
+        // 3. Integrate physics
         let gravity = self.project.world.gravity;
         let floor_y = self.project.world.floor_y;
         let is_2d = self.project.mode == DimensionMode::Mode2D;
@@ -226,7 +314,7 @@ impl WorldRuntime {
             }
         }
 
-        // 3. Resolve static-dynamic AABB overlaps & fire on_collide
+        // 4. Resolve static-dynamic AABB overlaps & fire on_collide
         let pairs = self.detect_collisions();
         for (a_id, b_id) in pairs {
             self.resolve_pair(&a_id, &b_id);
@@ -239,21 +327,19 @@ impl WorldRuntime {
         self.input.end_frame();
     }
 
-    fn node_bounds(n: &SceneNode, is_2d: bool) -> (Vec3, Vec3) {
+    fn node_bounds(proj: &Project, n: &SceneNode, is_2d: bool) -> (Vec3, Vec3) {
+        let wp = proj.world_position(&n.id);
         if is_2d || n.kind.is_2d() {
             let hx = (n.scale.x.abs() * 0.5).max(4.0);
             let hy = (n.scale.y.abs() * 0.5).max(4.0);
-            (
-                Vec3::new(n.position.x, n.position.y, 0.0),
-                Vec3::new(hx, hy, 10.0),
-            )
+            (Vec3::new(wp.x, wp.y, 0.0), Vec3::new(hx, hy, 10.0))
         } else {
             let half = Vec3::new(
                 (n.scale.x.abs() * n.physics.collider_size.x * 0.5).max(0.1),
                 (n.scale.y.abs() * n.physics.collider_size.y * 0.5).max(0.1),
                 (n.scale.z.abs() * n.physics.collider_size.z * 0.5).max(0.1),
             );
-            (n.position, half)
+            (wp, half)
         }
     }
 
@@ -266,7 +352,7 @@ impl WorldRuntime {
             if !a.visible || !a.physics.enabled {
                 continue;
             }
-            let (ca, ha) = Self::node_bounds(a, is_2d);
+            let (ca, ha) = Self::node_bounds(&self.project, a, is_2d);
             for b in nodes.iter().skip(i + 1) {
                 if !b.visible || !b.physics.enabled {
                     continue;
@@ -274,7 +360,7 @@ impl WorldRuntime {
                 if a.physics.is_static && b.physics.is_static {
                     continue;
                 }
-                let (cb, hb) = Self::node_bounds(b, is_2d);
+                let (cb, hb) = Self::node_bounds(&self.project, b, is_2d);
                 if (ca.x - cb.x).abs() < (ha.x + hb.x)
                     && (ca.y - cb.y).abs() < (ha.y + hb.y)
                     && (ca.z - cb.z).abs() < (ha.z + hb.z)
@@ -292,14 +378,13 @@ impl WorldRuntime {
         let Some(ib) = self.project.nodes.iter().position(|n| n.id == b_id) else { return };
         let a_static = self.project.nodes[ia].physics.is_static;
         let b_static = self.project.nodes[ib].physics.is_static;
-        // Skip trigger-style nodes tagged "trigger" or "collectible"
         if self.project.nodes[ia].tags.iter().any(|t| t == "trigger" || t == "collectible")
             || self.project.nodes[ib].tags.iter().any(|t| t == "trigger" || t == "collectible")
         {
             return;
         }
-        let (ca, ha) = Self::node_bounds(&self.project.nodes[ia], is_2d);
-        let (cb, hb) = Self::node_bounds(&self.project.nodes[ib], is_2d);
+        let (ca, ha) = Self::node_bounds(&self.project, &self.project.nodes[ia], is_2d);
+        let (cb, hb) = Self::node_bounds(&self.project, &self.project.nodes[ib], is_2d);
         let ox = (ha.x + hb.x) - (ca.x - cb.x).abs();
         let oy = (ha.y + hb.y) - (ca.y - cb.y).abs();
         let oz = if is_2d { f32::MAX } else { (ha.z + hb.z) - (ca.z - cb.z).abs() };
@@ -348,10 +433,65 @@ impl WorldRuntime {
         self.vms.insert(node_id.to_string(), vm);
     }
 
+    pub fn raycast(&self, origin: Vec3, dir: Vec3, max_dist: f32, ignore_id: Option<&str>) -> Option<String> {
+        let d = dir.normalized();
+        if d.len() < 1e-5 {
+            return None;
+        }
+        let is_2d = self.project.mode == DimensionMode::Mode2D;
+        let mut best_t = max_dist;
+        let mut hit_id = None;
+        for n in &self.project.nodes {
+            if !n.visible || Some(n.id.as_str()) == ignore_id || !matches!(n.kind, NodeKind::Mesh3D | NodeKind::Rect2D | NodeKind::Circle2D) {
+                continue;
+            }
+            let (center, half) = Self::node_bounds(&self.project, n, is_2d);
+            let bmin = center.sub(half);
+            let bmax = center.add(half);
+            if let Some(t) = ray_aabb(origin, d, bmin, bmax) {
+                if t >= 0.0 && t < best_t {
+                    best_t = t;
+                    hit_id = Some(n.id.clone());
+                }
+            }
+        }
+        hit_id
+    }
+
     fn next_rand(&mut self) -> f64 {
         self.rng = self.rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
         ((self.rng >> 11) as f64) / ((1u64 << 53) as f64)
     }
+}
+
+pub fn ray_aabb(orig: Vec3, dir: Vec3, bmin: Vec3, bmax: Vec3) -> Option<f32> {
+    let mut tmin = 0.0_f32;
+    let mut tmax = f32::INFINITY;
+    for axis in 0..3 {
+        let (o, d, lo, hi) = match axis {
+            0 => (orig.x, dir.x, bmin.x, bmax.x),
+            1 => (orig.y, dir.y, bmin.y, bmax.y),
+            _ => (orig.z, dir.z, bmin.z, bmax.z),
+        };
+        if d.abs() < 1e-6 {
+            if o < lo || o > hi {
+                return None;
+            }
+        } else {
+            let inv = 1.0 / d;
+            let mut t1 = (lo - o) * inv;
+            let mut t2 = (hi - o) * inv;
+            if t1 > t2 {
+                std::mem::swap(&mut t1, &mut t2);
+            }
+            tmin = tmin.max(t1);
+            tmax = tmax.min(t2);
+            if tmin > tmax {
+                return None;
+            }
+        }
+    }
+    Some(tmin)
 }
 
 struct RuntimeHost<'a> {
@@ -385,7 +525,14 @@ impl<'a> EngineHost for RuntimeHost<'a> {
             ))),
             "sin" => Ok(Val::Num(args.first().map(|v| v.as_num()).unwrap_or(0.0).sin())),
             "cos" => Ok(Val::Num(args.first().map(|v| v.as_num()).unwrap_or(0.0).cos())),
+            "atan2" => Ok(Val::Num(
+                args.first().map(|v| v.as_num()).unwrap_or(0.0).atan2(args.get(1).map(|v| v.as_num()).unwrap_or(1.0)),
+            )),
             "abs" => Ok(Val::Num(args.first().map(|v| v.as_num()).unwrap_or(0.0).abs())),
+            "sign" => {
+                let x = args.first().map(|v| v.as_num()).unwrap_or(0.0);
+                Ok(Val::Num(if x > 0.0 { 1.0 } else if x < 0.0 { -1.0 } else { 0.0 }))
+            }
             "sqrt" => Ok(Val::Num(args.first().map(|v| v.as_num()).unwrap_or(0.0).max(0.0).sqrt())),
             "floor" => Ok(Val::Num(args.first().map(|v| v.as_num()).unwrap_or(0.0).floor())),
             "round" => Ok(Val::Num(args.first().map(|v| v.as_num()).unwrap_or(0.0).round())),
@@ -406,6 +553,20 @@ impl<'a> EngineHost for RuntimeHost<'a> {
                 let b = args.get(1).map(|v| v.as_num()).unwrap_or(0.0);
                 let t = args.get(2).map(|v| v.as_num()).unwrap_or(0.0);
                 Ok(Val::Num(a + (b - a) * t))
+            }
+            "smoothstep" => {
+                let a = args.first().map(|v| v.as_num()).unwrap_or(0.0);
+                let b = args.get(1).map(|v| v.as_num()).unwrap_or(1.0);
+                let x = args.get(2).map(|v| v.as_num()).unwrap_or(0.0);
+                let t = ((x - a) / (b - a).max(1e-6)).clamp(0.0, 1.0);
+                Ok(Val::Num(t * t * (3.0 - 2.0 * t)))
+            }
+            "move_toward" => {
+                let cur = args.first().map(|v| v.as_num()).unwrap_or(0.0);
+                let target = args.get(1).map(|v| v.as_num()).unwrap_or(0.0);
+                let delta = args.get(2).map(|v| v.as_num()).unwrap_or(0.0).abs();
+                let diff = target - cur;
+                Ok(Val::Num(if diff.abs() <= delta { target } else { cur + diff.signum() * delta }))
             }
             "dist" => {
                 let a = args.first().map(|v| v.as_vec3()).unwrap_or(Vec3::ZERO);
@@ -463,6 +624,19 @@ impl<'a> EngineHost for RuntimeHost<'a> {
                 }
                 Ok(Val::Nil)
             }
+            "get_scale" => {
+                let id = args.first().map(Val::display_str).unwrap_or_default();
+                let p = self.rt.project.find_node(&id).map(|n| n.scale).unwrap_or(Vec3::ONE);
+                Ok(Val::Vec3(p))
+            }
+            "set_scale" => {
+                let id = args.first().map(Val::display_str).unwrap_or_default();
+                let v = args.get(1).map(Val::as_vec3).unwrap_or(Vec3::ONE);
+                if let Some(n) = self.rt.project.find_node_mut(&id) {
+                    n.scale = v;
+                }
+                Ok(Val::Nil)
+            }
             "get_vel" => {
                 let id = args.first().map(Val::display_str).unwrap_or_else(|| self_id.clone());
                 let v = self.rt.project.find_node(&id).map(|n| n.physics.velocity).unwrap_or(Vec3::ZERO);
@@ -494,12 +668,72 @@ impl<'a> EngineHost for RuntimeHost<'a> {
                 }
                 Ok(Val::Nil)
             }
+            "cam_follow" => {
+                let cam_id = args.first().map(Val::display_str).unwrap_or_else(|| "main_camera".into());
+                let target_id = args.get(1).map(Val::display_str).unwrap_or_else(|| "player".into());
+                let offset = args.get(2).map(Val::as_vec3).unwrap_or(Vec3::new(0.0, 4.5, 9.5));
+                let smooth = args.get(3).map(|v| v.as_num() as f32).unwrap_or(0.18).clamp(0.02, 1.0);
+                let target_p = self.rt.project.world_position(&target_id).add(offset);
+                let shake = self.rt.camera_shake_offset();
+                if let Some(cam) = self.rt.project.find_node_mut(&cam_id) {
+                    cam.position = cam.position.lerp(target_p.add(shake), smooth);
+                }
+                Ok(Val::Nil)
+            }
+            "look_at" => {
+                let id = args.first().map(Val::display_str).unwrap_or_else(|| self_id.clone());
+                let target = args.get(1).map(Val::as_vec3).unwrap_or(Vec3::ZERO);
+                let pos = self.rt.project.world_position(&id);
+                let dir = target.sub(pos);
+                let yaw = dir.x.atan2(-dir.z).to_degrees();
+                let horiz = (dir.x * dir.x + dir.z * dir.z).sqrt().max(1e-5);
+                let pitch = dir.y.atan2(horiz).to_degrees();
+                if let Some(n) = self.rt.project.find_node_mut(&id) {
+                    n.rotation.y = yaw;
+                    n.rotation.x = pitch;
+                }
+                Ok(Val::Nil)
+            }
+            "shake" => {
+                self.rt.shake_intensity = args.first().map(|v| v.as_num() as f32).unwrap_or(0.35);
+                self.rt.shake_time_left = args.get(1).map(|v| v.as_num() as f32).unwrap_or(0.25);
+                Ok(Val::Nil)
+            }
+            "emit_particles" => {
+                let pos = args.first().map(Val::as_vec3).unwrap_or(Vec3::ZERO);
+                let col = match args.get(1) {
+                    Some(Val::Color(c)) => *c,
+                    _ => Color::FROST,
+                };
+                let count = args.get(2).map(|v| v.as_num() as usize).unwrap_or(14);
+                let speed = args.get(3).map(|v| v.as_num() as f32).unwrap_or(3.2);
+                let is_2d = self.rt.project.mode == DimensionMode::Mode2D;
+                self.rt.emit_burst(pos, col, count, speed, is_2d);
+                Ok(Val::Nil)
+            }
+            "raycast" => {
+                let orig = args.first().map(Val::as_vec3).unwrap_or(Vec3::ZERO);
+                let dir = args.get(1).map(Val::as_vec3).unwrap_or(Vec3::new(0.0, 0.0, -1.0));
+                let max_d = args.get(2).map(|v| v.as_num() as f32).unwrap_or(40.0);
+                match self.rt.raycast(orig, dir, max_d, Some(&self_id)) {
+                    Some(hit) => Ok(Val::Str(hit)),
+                    None => Ok(Val::Nil),
+                }
+            }
             "set_color" => {
                 let id = args.first().map(Val::display_str).unwrap_or_default();
                 if let Some(Val::Color(c)) = args.get(1) {
                     if let Some(n) = self.rt.project.find_node_mut(&id) {
                         n.color = *c;
                     }
+                }
+                Ok(Val::Nil)
+            }
+            "set_emissive" => {
+                let id = args.first().map(Val::display_str).unwrap_or_default();
+                let em = args.get(1).map(|v| v.as_num() as f32).unwrap_or(0.0);
+                if let Some(n) = self.rt.project.find_node_mut(&id) {
+                    n.emissive = em;
                 }
                 Ok(Val::Nil)
             }
@@ -534,7 +768,7 @@ impl<'a> EngineHost for RuntimeHost<'a> {
                     .unwrap_or(false);
                 Ok(Val::Bool(has))
             }
-            "spawn" => {
+            "spawn" | "spawn_ex" => {
                 let kind_s = args.first().map(Val::display_str).unwrap_or_else(|| "Mesh3D".into());
                 let raw_name = args.get(1).map(Val::display_str).unwrap_or_else(|| "spawned".into());
                 let pos = args.get(2).map(Val::as_vec3).unwrap_or(Vec3::ZERO);
@@ -543,6 +777,18 @@ impl<'a> EngineHost for RuntimeHost<'a> {
                 let mut node = SceneNode::new(&raw_name, kind);
                 node.id = id.clone();
                 node.position = pos;
+                if let Some(Val::Color(c)) = args.get(3) {
+                    node.color = *c;
+                }
+                if let Some(s) = args.get(4) {
+                    node.scale = s.as_vec3();
+                }
+                if kind == NodeKind::Mesh3D {
+                    node.mesh = MeshShape::Sphere;
+                    node.scale = Vec3::new(0.45, 0.45, 0.45);
+                    node.physics.enabled = true;
+                    node.physics.gravity_scale = 0.25;
+                }
                 self.rt.project.nodes.push(node);
                 Ok(Val::Str(id))
             }

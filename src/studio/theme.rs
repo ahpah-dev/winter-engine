@@ -1,29 +1,31 @@
-//! Minimalist Winter Studio dark slate & frost-cyan theme.
+//! Minimalist Winter Studio dark obsidian & frost-cyan theme.
 use eframe::egui::{self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, Stroke};
 
-pub const BG0: Color32 = Color32::from_rgb(8, 11, 16);
-pub const BG_STAGE: Color32 = Color32::from_rgb(11, 15, 22);
-pub const BG1: Color32 = Color32::from_rgb(15, 20, 29);
-pub const BG2: Color32 = Color32::from_rgb(22, 29, 41);
-pub const BG3: Color32 = Color32::from_rgb(31, 41, 56);
+pub const BG0: Color32 = Color32::from_rgb(7, 10, 15);
+pub const BG_STAGE: Color32 = Color32::from_rgb(9, 13, 20);
+pub const BG1: Color32 = Color32::from_rgb(14, 19, 28);
+pub const BG2: Color32 = Color32::from_rgb(21, 28, 40);
+pub const BG3: Color32 = Color32::from_rgb(30, 40, 56);
+pub fn glass() -> Color32 {
+    Color32::from_rgba_unmultiplied(12, 17, 26, 215)
+}
 
-pub const BORDER: Color32 = Color32::from_rgb(30, 39, 53);
-pub const BORDER_HI: Color32 = Color32::from_rgb(48, 62, 84);
+pub const BORDER: Color32 = Color32::from_rgb(27, 36, 50);
+pub const BORDER_HI: Color32 = Color32::from_rgb(46, 60, 82);
 
 pub const TEXT: Color32 = Color32::from_rgb(238, 244, 252);
-pub const MUTED: Color32 = Color32::from_rgb(142, 158, 179);
-pub const MUTED2: Color32 = Color32::from_rgb(92, 108, 130);
+pub const MUTED: Color32 = Color32::from_rgb(138, 154, 176);
+pub const MUTED2: Color32 = Color32::from_rgb(86, 102, 124);
 
 pub const ICE: Color32 = Color32::from_rgb(56, 189, 248);
 pub const FROST: Color32 = Color32::from_rgb(125, 211, 252);
-pub const ICE_FILL: Color32 = Color32::from_rgb(16, 44, 66);
+pub const ICE_FILL: Color32 = Color32::from_rgb(16, 44, 68);
 
 pub const OK_GREEN: Color32 = Color32::from_rgb(52, 211, 153);
-pub const OK_FILL: Color32 = Color32::from_rgb(16, 46, 36);
+pub const OK_FILL: Color32 = Color32::from_rgb(16, 44, 34);
 
 pub const WARN: Color32 = Color32::from_rgb(251, 191, 36);
 pub const DANGER: Color32 = Color32::from_rgb(248, 113, 113);
-pub const DANGER_FILL: Color32 = Color32::from_rgb(48, 20, 24);
 
 fn load_ui_font_bytes() -> Option<Vec<u8>> {
     for path in [
@@ -52,6 +54,9 @@ pub fn apply(ctx: &egui::Context) {
 
     ctx.set_theme(egui::ThemePreference::Dark);
     ctx.all_styles_mut(|s| {
+        s.spacing.item_spacing = egui::vec2(6.0, 5.0);
+        s.spacing.button_padding = egui::vec2(9.0, 4.5);
+
         let v = &mut s.visuals;
         *v = egui::Visuals::dark();
         v.panel_fill = BG1;

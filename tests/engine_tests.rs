@@ -43,6 +43,7 @@ fn all_templates_compile_and_render_cleanly() {
                 show_grid: true,
                 show_gizmos: false,
                 hud_lines: &rt.hud_lines,
+                particles: &rt.particles,
                 time: rt.time,
             },
         );
@@ -50,6 +51,41 @@ fn all_templates_compile_and_render_cleanly() {
         assert!(png.starts_with(b"\x89PNG"));
         assert!(png.len() > 200);
     }
+}
+
+#[test]
+fn hierarchical_transforms_particles_raycast_and_picking_work() {
+    let (proj, _) = templates::build_template("3d-platformer", None);
+    // Child visor inherits player's world position
+    let p_pos = proj.world_position("player");
+    let v_pos = proj.world_position("player_visor");
+    assert!((v_pos.x - p_pos.x).abs() < 0.01);
+    assert!(v_pos.y > p_pos.y);
+
+    // Viewport picking hits center snow_ground
+    let opts = RenderOptions {
+        width: 320,
+        height: 180,
+        view: RenderView::Editor,
+        editor_cam: EditorCamera::default(),
+        selected_id: None,
+        show_grid: true,
+        show_gizmos: true,
+        hud_lines: &[],
+        particles: &[],
+        time: 0.0,
+    };
+    let hit = winter_engine::render::pick_node_at(&proj, &opts, 160.0, 110.0);
+    assert!(hit.is_some());
+
+    // Raycast + particles + math in WorldRuntime
+    let mut rt = WorldRuntime::new(proj);
+    rt.emit_burst(Vec3::new(0.0, 2.0, 0.0), Color::FROST, 12, 2.5, false);
+    assert_eq!(rt.particles.len(), 12);
+    for _ in 0..15 {
+        rt.step(1.0 / 60.0);
+    }
+    assert!(rt.raycast(Vec3::new(0.0, 5.0, 0.0), Vec3::new(0.0, -1.0, 0.0), 20.0, None).is_some());
 }
 
 #[test]

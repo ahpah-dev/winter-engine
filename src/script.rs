@@ -1001,11 +1001,26 @@ fn eval_expr(
             for a in arg_exprs {
                 args.push(eval_expr(a, prog, vm, env, host)?);
             }
-            if prog.functions.contains_key(name) {
-                call_fn(prog, name, args, vm, host)
-            } else {
-                host.call_builtin(name, args)
+            match name.as_str() {
+            "push" => {
+                // push(list, val) -> returns new list (immutable-friendly)
+                let mut list = match args.first() {
+                    Some(Val::List(l)) => l.clone(),
+                    _ => Vec::new(),
+                };
+                if let Some(v) = args.get(1) {
+                    list.push(v.clone());
+                }
+                Ok(Val::List(list))
             }
+            _ => {
+                if prog.functions.contains_key(name) {
+                    call_fn(prog, name, args, vm, host)
+                } else {
+                    host.call_builtin(name, args)
+                }
+            }
+        }
         }
     }
 }

@@ -1,8 +1,8 @@
-//! Unified 2D & 3D scene graph and project schema (`winter.toml`).
-use crate::math::{parse_color, parse_vec3, Color, Vec3};
+//! Unified 2D & 3D scene graph, materials, hierarchical transforms, and project schema (`winter.toml`).
+use crate::math::{parse_color, parse_vec3, Color, Mat4, Vec3};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -155,6 +155,43 @@ impl MeshShape {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+pub enum MaterialPattern {
+    Solid,
+    Checker,
+    Grid,
+    Stripes,
+    Frost,
+}
+
+impl Default for MaterialPattern {
+    fn default() -> Self {
+        Self::Solid
+    }
+}
+
+impl MaterialPattern {
+    pub const ALL: [MaterialPattern; 5] = [
+        Self::Solid,
+        Self::Checker,
+        Self::Grid,
+        Self::Stripes,
+        Self::Frost,
+    ];
+
+    pub fn from_str_flex(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "solid" | "none" => Some(Self::Solid),
+            "checker" | "checkers" | "tile" => Some(Self::Checker),
+            "grid" => Some(Self::Grid),
+            "stripes" | "stripe" => Some(Self::Stripes),
+            "frost" | "ice" => Some(Self::Frost),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum LightKind {
     Directional,
     Point,
@@ -208,6 +245,9 @@ pub struct SceneNode {
     pub scale: Vec3,
     pub mesh: MeshShape,
     pub color: Color,
+    pub secondary_color: Option<Color>,
+    pub pattern: MaterialPattern,
+    pub cast_shadow: bool,
     pub emissive: f32,
     pub metallic: f32,
     pub roughness: f32,
@@ -221,6 +261,8 @@ pub struct SceneNode {
     pub light_range: f32,
     pub fov_deg: f32,
     pub zoom_2d: f32,
+    pub particle_rate: f32,
+    pub particle_speed: f32,
     pub sfx_preset: String,
     pub script: Option<String>,
     pub tags: Vec<String>,
@@ -242,19 +284,24 @@ impl Default for SceneNode {
             scale: Vec3::ONE,
             mesh: MeshShape::Box,
             color: Color::ICE,
+            secondary_color: None,
+            pattern: MaterialPattern::Solid,
+            cast_shadow: true,
             emissive: 0.0,
-            metallic: 0.1,
-            roughness: 0.55,
+            metallic: 0.15,
+            roughness: 0.45,
             wireframe: false,
             unlit: false,
             text: String::new(),
             font_size: 22.0,
             corner_radius: 6.0,
             light_kind: LightKind::Directional,
-            light_intensity: 1.15,
+            light_intensity: 1.25,
             light_range: 18.0,
             fov_deg: 55.0,
             zoom_2d: 1.0,
+            particle_rate: 16.0,
+            particle_speed: 1.6,
             sfx_preset: "coin".into(),
             script: None,
             tags: Vec::new(),
@@ -294,12 +341,15 @@ impl SceneNode {
                 node.rotation = Vec3::new(-45.0, 35.0, 0.0);
                 node.color = Color::WHITE;
             }
+            NodeKind::Particles => {
+                node.color = Color::FROST;
+                node.emissive = 0.6;
+            }
             _ => {}
         }
         node
     }
 
-    /// Set a named property dynamically (used by MCP `winter_set_prop` and CLI).
     pub fn set_prop(&mut self, prop: &str, value: &Value) -> Result<(), String> {
         match prop {
             "name" => {
@@ -332,7 +382,17 @@ impl SceneNode {
                 self.mesh = MeshShape::from_str_flex(s).ok_or_else(|| format!("unknown mesh shape: {s}"))?;
             }
             "color" | "albedo" => {
-                self.color = parse_color(value).ok_or("invalid color (expected #hex, Color(r,g,b,a), or [r,g,b,a])")?;
+                self.color = parse_color(value).ok_or("invalid color")?;
+            }
+            "secondary_color" => {
+                self.secondary_color = Some(parse_color(value).ok_or("invalid secondary_color")?);
+            }
+            "pattern" => {
+                let s = value.as_str().ok_or("pattern must be string")?;
+                self.pattern = MaterialPattern::from_str_flex(s).ok_or_else(|| format!("unknown pattern: {s}"))?;
+            }
+            "cast_shadow" => {
+                self.cast_shadow = value.as_bool().ok_or("cast_shadow must be bool")?;
             }
             "emissive" => {
                 self.emissive = value.as_f64().ok_or("emissive must be number")? as f32;
@@ -376,6 +436,12 @@ impl SceneNode {
             }
             "zoom" | "zoom_2d" => {
                 self.zoom_2d = value.as_f64().ok_or("zoom_2d must be number")? as f32;
+            }
+            "particle_rate" => {
+                self.particle_rate = value.as_f64().ok_or("particle_rate must be number")? as f32;
+            }
+            "particle_speed" => {
+                self.particle_speed = value.as_f64().ok_or("particle_speed must be number")? as f32;
             }
             "script" => {
                 self.script = value.as_str().map(|s| s.to_string()).filter(|s| !s.is_empty());
@@ -422,6 +488,8 @@ pub struct WorldSettings {
     pub ambient_strength: f32,
     pub fog_color: Color,
     pub fog_density: f32,
+    pub shadows_enabled: bool,
+    pub bloom_enabled: bool,
     pub show_grid: bool,
     pub gravity: f32,
     pub floor_y: Option<f32>,
@@ -432,12 +500,14 @@ pub struct WorldSettings {
 impl Default for WorldSettings {
     fn default() -> Self {
         Self {
-            sky_top: Color::rgba(0.04, 0.07, 0.13, 1.0),
-            sky_bottom: Color::rgba(0.11, 0.18, 0.28, 1.0),
-            ambient_color: Color::rgba(0.65, 0.80, 0.98, 1.0),
-            ambient_strength: 0.28,
-            fog_color: Color::rgba(0.10, 0.16, 0.25, 1.0),
-            fog_density: 0.015,
+            sky_top: Color::rgba(0.03, 0.06, 0.12, 1.0),
+            sky_bottom: Color::rgba(0.11, 0.19, 0.31, 1.0),
+            ambient_color: Color::rgba(0.62, 0.80, 1.0, 1.0),
+            ambient_strength: 0.30,
+            fog_color: Color::rgba(0.10, 0.17, 0.28, 1.0),
+            fog_density: 0.012,
+            shadows_enabled: true,
+            bloom_enabled: true,
             show_grid: true,
             gravity: -22.0,
             floor_y: Some(0.0),
@@ -463,7 +533,7 @@ impl Default for Project {
     fn default() -> Self {
         Self {
             name: "winter-game".into(),
-            version: "0.1.0".into(),
+            version: "0.2.0".into(),
             mode: DimensionMode::Mode3D,
             world: WorldSettings::default(),
             nodes: Vec::new(),
@@ -481,7 +551,6 @@ impl Project {
         let raw = std::fs::read_to_string(&toml_path).map_err(|e| format!("{}: {e}", toml_path.display()))?;
         let mut proj: Project = toml::from_str(&raw).map_err(|e| format!("{}: {e}", toml_path.display()))?;
 
-        // Load external script files from `scripts/*.ws` if present (override/supplement inline scripts)
         let scripts_dir = dir.join("scripts");
         if scripts_dir.is_dir() {
             if let Ok(entries) = std::fs::read_dir(&scripts_dir) {
@@ -512,7 +581,6 @@ impl Project {
                 std::fs::write(&target, code).map_err(|e| format!("{}: {e}", target.display()))?;
             }
         }
-        // Keep `winter.toml` crisp & readable by writing scripts to `scripts/*.ws`
         let mut clone = self.clone();
         clone.scripts.clear();
         let toml_str = toml::to_string_pretty(&clone).map_err(|e| e.to_string())?;
@@ -536,6 +604,60 @@ impl Project {
             return self.nodes.get_mut(idx);
         }
         None
+    }
+
+    /// Compute full hierarchical world transform matrix (including parent chain, cycle-safe).
+    pub fn world_matrix(&self, id: &str) -> Mat4 {
+        let mut chain = Vec::new();
+        let mut visited = HashSet::new();
+        let mut cur_id = Some(id.to_string());
+        while let Some(cid) = cur_id {
+            if !visited.insert(cid.clone()) {
+                break;
+            }
+            if let Some(n) = self.find_node(&cid) {
+                chain.push(n);
+                cur_id = n.parent.clone();
+            } else {
+                break;
+            }
+        }
+        let mut mat = Mat4::identity();
+        for n in chain.into_iter().rev() {
+            mat = mat.mul(&Mat4::trs(n.position, n.rotation, n.scale));
+        }
+        mat
+    }
+
+    /// Compute world-space position (ignoring scale of self, inheriting parent TRS).
+    pub fn world_position(&self, id: &str) -> Vec3 {
+        let Some(node) = self.find_node(id) else {
+            return Vec3::ZERO;
+        };
+        if let Some(ref pid) = node.parent {
+            self.world_matrix(pid).transform_point(node.position)
+        } else {
+            node.position
+        }
+    }
+
+    /// Check effective visibility across parent chain.
+    pub fn is_effectively_visible(&self, id: &str) -> bool {
+        let mut visited = HashSet::new();
+        let mut cur = Some(id.to_string());
+        while let Some(cid) = cur {
+            if !visited.insert(cid.clone()) {
+                break;
+            }
+            let Some(n) = self.find_node(&cid) else {
+                return false;
+            };
+            if !n.visible {
+                return false;
+            }
+            cur = n.parent.clone();
+        }
+        true
     }
 
     pub fn unique_id(&self, base: &str) -> String {

@@ -452,6 +452,7 @@ pub fn execute_tool(name: &str, args: &Value, project_dir: &Path) -> Result<Tool
                     show_grid: target != "game",
                     show_gizmos: target == "viewport",
                     hud_lines: &rt.hud_lines,
+                    particles: &rt.particles,
                     time: rt.time,
                 },
             );
@@ -689,6 +690,7 @@ fn run_verification(args: &Value, project_dir: &Path) -> Result<ToolOutput, Stri
                 show_grid: true,
                 show_gizmos: false,
                 hud_lines: &rt.hud_lines,
+                particles: &rt.particles,
                 time: rt.time,
             },
         );
